@@ -64,6 +64,9 @@ const codePointRows = (...codePoints: number[]) =>
 /** ZERO WIDTH SPACE, BOM, WORD JOINER, and tag characters (first, `A`, last). */
 const INVISIBLE = codePointRows(0x200b, 0xfeff, 0x2060, 0xe0000, 0xe0041, 0xe007f);
 
+// Vitest can only check elapsed time after these synchronous tests return. Their CPU bounds apply during the run.
+const cpuTest = { timeout: 0 };
+
 /** Thread CPU milliseconds `work` takes, which test files running beside it cannot inflate. */
 const cpuMs = (work: () => void) => {
   const start = process.threadCpuUsage();
@@ -258,7 +261,7 @@ describe('numberInput', () => {
     ['a fraction', (n: number) => `0.${'0'.repeat(n)}1`],
     ['edge whitespace', (n: number) => `${' '.repeat(n)}5 ${' '.repeat(n)}`],
     ['inner whitespace', (n: number) => `5${' '.repeat(n)}5`],
-  ])('reads %s in linear time', (_name, make) => {
+  ])('reads %s in linear time', cpuTest, (_name, make) => {
     expectLinearTime(make, (text) => number.safeParse(text));
   });
 });
@@ -425,7 +428,7 @@ describe('idListInput', () => {
     ['numeric text', (size: number) => '9'.repeat(size)],
     ['comma blanks', (size: number) => ','.repeat(size)],
     ['URL suffix', (size: number) => `https://www.artic.edu/artworks/7/${'x'.repeat(size - 31)}`],
-  ])('bounds caller-input CPU over 64x scale for %s', (_name, make) => {
+  ])('bounds caller-input CPU over 64x scale for %s', cpuTest, (_name, make) => {
     const sizes = [5000, 20000, 80000, 320000];
     const times = sizes.map((size) => {
       const value = make(size);
@@ -1004,7 +1007,7 @@ describe('htmlToText', () => {
       ['repeated tag openings', (size: number) => '<a '.repeat(size / 3)],
       ['a line-break tag followed by spaces', (size: number) => `<br${' '.repeat(size)}`],
       ['an entity name with no semicolon', (size: number) => `&${'a'.repeat(size)}`],
-    ])('converts %s in linear time', (_name, make) => {
+    ])('converts %s in linear time', cpuTest, (_name, make) => {
       const small = make(MIB / 4);
       const large = make(MIB);
       htmlToText(small);
@@ -1044,7 +1047,7 @@ describe('htmlToText', () => {
         'nested table markup',
         (size: number) => '<tr><td><b>x</b></td><td>y</td></tr>'.repeat(size / 35),
       ],
-    ])('bounds citation/table scanner CPU over 64x scale: %s', (_name, make) => {
+    ])('bounds citation/table scanner CPU over 64x scale: %s', cpuTest, (_name, make) => {
       const small = make(MIB / 64);
       const large = make(MIB);
       htmlToText(small);
@@ -1071,7 +1074,7 @@ describe('htmlToText', () => {
     ['a path of entity slashes', (n: number) => `<a href="/${'&#47;'.repeat(n / 5)}">x</a>`],
     ['a path of parent segments', (n: number) => `<a href="/${'../'.repeat(n / 3)}">x</a>`],
     ['a path ending in an unsafe character', (n: number) => `<a href="/${'a'.repeat(n)}\\">x</a>`],
-  ])('converts %s in linear time', (_name, make) => {
+  ])('converts %s in linear time', cpuTest, (_name, make) => {
     expectLinearTime(make, htmlToText);
   });
 
@@ -1094,7 +1097,7 @@ describe('htmlToText', () => {
         ['UTF-16 closed spans throughout', (n: number) => repeatTo('<https://x.test/’> “q” ', n)],
         ['one long line ending in a break', (n: number) => `${repeatTo('§1 x', n)}\ny`],
         ['breaks throughout', (n: number) => repeatTo('  \r\n', n)],
-      ])('converts %s in linear time', (_name, make) => {
+      ])('converts %s in linear time', cpuTest, (_name, make) => {
         expectLinearTime(make, (text) => htmlToText(text, mode));
       });
     });
@@ -1679,7 +1682,7 @@ describe('withoutStopWords', () => {
     ['curly-apostrophe stop words throughout', (n: number) => 'it’s '.repeat(Math.ceil(n / 5))],
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
     ['breaks throughout', (n: number) => '  \r\n'.repeat(Math.ceil(n / 4))],
-  ])('runs in linear time on %s', (_name, make) => {
+  ])('runs in linear time on %s', cpuTest, (_name, make) => {
     expectLinearTime(make, withoutStopWords);
   });
 });
