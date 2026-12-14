@@ -171,7 +171,9 @@ async function attachLinkedRecords(
   for (const { kind, capped } of kinds) {
     if (capped.length === 0) continue;
     notices.push(
-      `Linked ${kind} are capped at ${MAX_RELATED_MEDIA} per call; artwork ${capped.join(', ')} is missing some or all of them. Call artic_get_artworks with fewer ids to load them.`,
+      entries.length === 1
+        ? `Linked ${kind} are capped at ${MAX_RELATED_MEDIA} per call. Artwork ${capped[0]} alone exceeds this cap.`
+        : `Linked ${kind} are capped at ${MAX_RELATED_MEDIA} per call; artwork ${capped.join(', ')} is missing some or all of them. Call artic_get_artworks with fewer ids to load them.`,
     );
   }
   return {

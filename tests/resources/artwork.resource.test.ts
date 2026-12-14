@@ -427,12 +427,32 @@ describe('artic://artworks/{id} related media', () => {
     },
   );
 
+  it('retries a failed sound read while keeping successful records cached', async () => {
+    let available = false;
+    const fetchFake = serve([withSounds(7, 1)], () =>
+      available ? Response.json(searchEnvelope(soundsFor(1))) : new Response(null, { status: 503 }),
+    );
+    expect((await read('7')).notice).toBe(RELATED_MEDIA_DEGRADED);
+    available = true;
+    const complete = await read('7');
+    expect(complete.artwork.related_media).toHaveLength(1);
+    expect(complete).not.toHaveProperty('notice');
+    expect(await read('7')).toEqual(complete);
+    expect(paths(fetchFake)).toEqual([
+      '/artworks',
+      '/sounds/search',
+      '/sounds/search',
+      '/sounds/search',
+      '/sounds/search',
+    ]);
+  });
+
   it('caps related media at 100 sounds and says so', async () => {
     serve([withSounds(7, 105)], soundsFor(100));
     const body = await read('7');
     expect(body.artwork.related_media as unknown[]).toHaveLength(100);
     expect(body.notice).toBe(
-      'Linked sound recordings are capped at 100 per call; artwork 7 is missing some or all of them. Call artic_get_artworks with fewer ids to load them.',
+      'Linked sound recordings are capped at 100 per call. Artwork 7 alone exceeds this cap.',
     );
   });
 
@@ -547,7 +567,7 @@ describe('artic://artworks/{id} publication sections and texts', () => {
     serveLinked({ ...withSounds(7, 101), section_ids: [1] }, jsonResponder({}, 500));
     const body = await read('7');
     expect(body.notice).toBe(
-      'The linked publication sections could not be loaded; the artwork records themselves are complete. Call artic_get_artworks again to retry. Linked sound recordings are capped at 100 per call; artwork 7 is missing some or all of them. Call artic_get_artworks with fewer ids to load them.',
+      'The linked publication sections could not be loaded; the artwork records themselves are complete. Call artic_get_artworks again to retry. Linked sound recordings are capped at 100 per call. Artwork 7 alone exceeds this cap.',
     );
   });
 
@@ -622,10 +642,10 @@ describe('artic://artworks/{id} upstream failures', () => {
 // --- Definition ----------------------------------------------------------------------------------------------------
 
 describe('artic://artworks/{id} definition', () => {
-  it('is named, typed, and cacheable as designed', () => {
+  it('uses the private, zero-lifetime SDK default even when linked records are missing', () => {
     expect(artworkResource.name).toBe('artic-artwork');
     expect(artworkResource.mimeType).toBe('application/json');
-    expect(artworkResource.cacheHint).toEqual({ ttlMs: 21_600_000, cacheScope: 'public' });
+    expect(artworkResource.cacheHint).toBeUndefined();
   });
 
   it('declares no list(), the collection being unbounded', () => {
@@ -644,7 +664,7 @@ describe('artic://artworks/{id} definition', () => {
       [
         'rate_limited',
         JsonRpcErrorCode.RateLimited,
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then read the same artwork URI again. Space out resource reads.',
       ],
       [
         'request_blocked',

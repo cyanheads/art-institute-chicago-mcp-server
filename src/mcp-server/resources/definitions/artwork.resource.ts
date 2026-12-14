@@ -22,7 +22,6 @@ export const artworkResource = resource('artic://artworks/{id}', {
       .regex(/^\d{1,16}$/)
       .describe('Artwork id (1-16 digits), from artic_search_artworks.'),
   }),
-  cacheHint: { ttlMs: 21_600_000, cacheScope: 'public' },
   errors: [
     {
       reason: 'artwork_not_found',
@@ -37,7 +36,7 @@ export const artworkResource = resource('artic://artworks/{id}', {
       when: 'The Art Institute API throttled this server and retries ran out, or the shared request queue could not start the call in time.',
       retryable: true,
       recovery:
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then read the same artwork URI again. Space out resource reads.',
       thrownBy: 'service',
     },
     {
