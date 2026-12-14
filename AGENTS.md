@@ -2,9 +2,9 @@
 
 **Server:** art-institute-chicago-mcp-server
 **Version:** 0.3.2
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.22`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -17,10 +17,10 @@ The server wraps the Art Institute of Chicago public API (`https://api.artic.edu
 
 - **One service, one host.** `AicService` (`src/services/aic/aic-service.ts`) makes every upstream call: a process-wide pacer (`AIC_REQUESTS_PER_MINUTE`, default 50, under the published 60/min anonymous limit), `withRetry` inside a 20 s deadline per request, an in-process LRU cache keyed by request URL, a 5 MiB body ceiling, and the `AIC-User-Agent` header built from `AIC_CONTACT`. Image URLs are constructed in `aic-text.ts`, never fetched.
 - **Request boundary.** Plain `fetch`, not `fetchWithTimeout`: the API reports paging errors as 403 JSON, search-backend rejections as 400 text, and firewall blocks as a non-JSON 403, and each maps to its own reason (`page_beyond_window`, `upstream_rejected_query`, `request_blocked`). Only a 429 is `rate_limited`. A search whose GET query string would pass 2,048 bytes, the firewall's limit, goes out as `POST <path>` with the same JSON body and is cached under its GET URL. The listing-by-ids routes stay GET: an id list whose query would pass the limit goes out as consecutive GETs that each fit, sent in turn within one request's deadline and merged in request order.
-- **Search window.** Requested limits reach 1,000; applied caps are 100 rows on every search tool (the API's page maximum, which artist ids mode shares) and 1,000 values for vocabulary. Defaults are 10 rows (audio 2, vocabulary 25). The caller's `limit` and `ids` are the only size control; nothing trims a response by bytes. Page calculations and upstream calls use the applied cap. A page must start inside the window, `(page − 1) × applied_limit < 1000`; the page that crosses match 1,000 sends `from` with the rows left and returns them (`pageWindow()`). Clamping, continuation, and a shortened page are disclosed on both surfaces.
+- **Search window.** `limitInput()` accepts oversized integer limits by default. `AIC_CLAMP_LIMITS=false` advertises and enforces the served caps. These are 100 rows on every search tool (the API's page maximum, which artist ids mode shares) and 1,000 values for vocabulary. Defaults are 10 rows (audio 2, vocabulary 25). The caller's `limit` and `ids` are the only size control; nothing trims a response by bytes. Page calculations and upstream calls use the applied cap. A page must start inside the window, `(page − 1) × applied_limit < 1000`; the page that crosses match 1,000 sends `from` with the rows left and returns them (`pageWindow()`). Clamping, continuation, and a shortened page are disclosed on both surfaces.
 - **Licensing is per surface.** Artwork metadata, agents, exhibitions, vocabulary terms, and `/sounds` and `/texts` assets are CC0; artwork `description` is CC BY 4.0 (`description_attribution`); images are reusable only when `is_public_domain`; audio-guide content (`license_text` plus `source_citation`) and publication sections (`publication_license_text` plus `publication_citation`) are for noncommercial educational and personal use. An output that returns licensed text carries its terms.
 - **Upstream text is data.** HTML, including requested exhibition/publication histories, becomes plain text once at the service boundary. Preserve blank-line paragraphs, exact entity case, table boundaries, and safe HTTP(S) citations as plain text, an anchor path (`/artists/1`) resolved on `https://www.artic.edu`; decode href entities once and omit unsafe destinations. A literal `<scheme://…>` span is a URL, not a tag: it renders `(url)` through the same screen. Record `provenance`, `on_loan`, and `inscriptions` convert too (inscriptions keep single newlines). Upstream URLs also pass `httpUrl()`, the IIIF base `iiifBaseUrl()`, and image ids `iiifImageId()`. In `format()`, free text goes through `quoteBlock()`, inline slots through `inlineSafe()`, and URLs through `printableUrl()`; `structuredContent` keeps normalized strings without rendering escapes.
-- **Relationship and authority ids.** Exhibition `artwork_id`/`artist_id` filters AND exact recorded links with text/date conditions; missing links do not establish historical exclusion. Artist `ulan_id` is an optional Getty authority identifier, never a museum relationship id. Artist facets aggregate every `artist_ids` credit and pair labels by raw source index before validation.
+- **Relationship and authority ids.** Exhibition `artworks` preserves museum order and carries ids by default. Only request `artwork_titles` when `include_artwork_titles` is true. Pair by raw index before filtering ids, and only when both arrays have equal length. Exhibition `artwork_id`/`artist_id` filters AND exact recorded links with text/date conditions; missing links do not establish historical exclusion. Artist `ulan_id` is an optional Getty authority identifier, never a museum relationship id. Artist facets aggregate every `artist_ids` credit and pair labels by raw source index before validation.
 - **Secondary calls degrade.** When a secondary request fails in `artic_get_artworks` (sound recordings, publication sections, text documents: loaded concurrently, each degrading alone) or `artic_search_artists` (artwork counts), the primary records return with a notice. Cancellation still rethrows.
 
 ---
@@ -71,12 +71,12 @@ import {
   booleanInput,
   containsPattern,
   inlineSafe,
-  numberInput,
   VOCABULARY_FIELDS,
   VOCABULARY_FILTERS,
 } from '@/services/aic/aic-text.js';
+import { clampNotice, limitInput } from '../result-limit.js';
 
-/** Most values one call returns: the input maximum. The terms aggregation takes it as its size directly. */
+/** Maximum terms aggregation size served in one call. */
 const LIMIT_MAX = 1000;
 
 export const lookupVocabulary = tool('artic_lookup_vocabulary', {
@@ -88,7 +88,7 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
     // Every optional input is wrapped: a form client's "" becomes unset, or the default; numberInput and booleanInput also read "5" and "true".
     contains: blankAsUnset(z.string().trim().max(60).optional()).describe('Case- and accent-insensitive substring …'),
     public_domain_only: booleanInput(z.boolean().default(false)).describe('Count only public-domain artworks.'),
-    limit: numberInput(z.number().int().min(1).max(LIMIT_MAX).default(25)).describe('Values to return, most common first (1-1,000). Narrow with contains for more specific values.'),
+    limit: limitInput(25, 1, LIMIT_MAX).describe('Requested values, most common first. At most 1,000 are returned. Narrow with contains for more specific values.'),
   }),
   output: z.object({
     vocabulary: z.enum(VOCABULARY_FILTERS).describe('The vocabulary listed.'),
@@ -114,22 +114,26 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
   ],
 
   async handler(input, ctx) {
-    ctx.enrich({ truncated: false, shown: 0, cap: input.limit });
+    const cap = Math.min(input.limit, LIMIT_MAX);
+    ctx.enrich({ truncated: false, shown: 0, cap });
     const result = await getAicService().aggregate(
       VOCABULARY_FIELDS[input.vocabulary],
       {
-        size: input.limit,
+        size: cap,
         include: input.contains ? containsPattern(input.contains) : undefined,
         public_domain_only: input.public_domain_only,
       },
       ctx,
     );
     const values = result.buckets.map((b) => ({ value: b.key, artwork_count: b.doc_count }));
-    ctx.enrich({ shown: values.length });
-    if (result.sum_other_doc_count > 0) {
-      ctx.enrich.truncated({ shown: values.length, cap: input.limit, guidance: input.limit === LIMIT_MAX ? 'More values exist: narrow with contains.' : 'More values exist: raise limit (up to 1,000) or narrow with contains.' });
+    const fragments = clampNotice(ctx, lookupVocabulary.name, input.limit, cap);
+    const truncated = result.sum_other_doc_count > 0;
+    if (truncated) {
+      fragments.push(cap === LIMIT_MAX ? 'More values exist: narrow with contains.' : 'More values exist: raise limit (up to 1,000) or narrow with contains.');
     }
-    // … zero-value notice
+    // … append any zero-value notice
+    ctx.enrich({ shown: values.length, truncated });
+    if (fragments.length) ctx.enrich.notice(fragments.join(' '));
     return { vocabulary: input.vocabulary, filter_param: input.vocabulary, values };
   },
 
@@ -163,9 +167,9 @@ export const artworkResource = resource('artic://artworks/{id}', {
   description: 'Read one Art Institute of Chicago artwork record by id as JSON: …',
   mimeType: 'application/json',
   params: z.object({
-    id: z.string().regex(/^\d+$/).describe('Artwork id (digits), from artic_search_artworks.'),
+    id: z.string().regex(/^\d{1,16}$/).describe('Artwork id (1-16 digits), from artic_search_artworks.'),
   }),
-  cacheHint: { ttlMs: 21_600_000, cacheScope: 'public' },
+  // Keep the private zero-lifetime default because a linked load can fail on any read.
   errors: [
     {
       reason: 'artwork_not_found',
@@ -210,6 +214,7 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
+  clampLimits: z.stringbool().default(true).describe('Cap oversized limits and disclose the applied size. Set false to reject them.'),
   contact: z
     .string()
     .trim()
@@ -225,6 +230,7 @@ export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 let _config: ServerConfig | undefined;
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
+    clampLimits: 'AIC_CLAMP_LIMITS',
     contact: 'AIC_CONTACT',
     requestsPerMinute: 'AIC_REQUESTS_PER_MINUTE',
   });
@@ -232,11 +238,11 @@ export function getServerConfig(): ServerConfig {
 }
 ```
 
-`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`AIC_REQUESTS_PER_MINUTE`) not the path (`requestsPerMinute`), and reads an empty value as unset, so a blank from a bundle install falls through to the default. Throws `ConfigurationError`, which the framework prints as a clean startup banner.
+`parseEnvConfig` maps Zod schema paths → env var names so errors name the variable (`AIC_REQUESTS_PER_MINUTE`) not the path (`requestsPerMinute`), and reads an empty value as unset, so a blank from a bundle install falls through to the default. Throws `ConfigurationError`, which the framework prints as a clean startup banner in `setup()`. At import time the raw stack appears instead.
 
-For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false/1/0/yes/no/on/off` and rejects anything else, so `=false` actually disables.
+For env booleans use `z.stringbool()`, never `z.coerce.boolean()` — `Boolean("false")` is `true`, so a coerced flag can't be disabled through the environment. `z.stringbool()` parses `true/false`, `1/0`, `yes/no`, `on/off`, `y/n`, and `enabled/disabled` (any case) and rejects anything else, so `=false` actually disables.
 
-A new variable lands in `.env.example`, both `server.json` packages, `manifest.json` (`user_config` plus `mcp_config.env`), both plugin manifests, and the README Configuration table together.
+A new server-specific variable lands in `.env.example`, both `server.json` packages, `manifest.json` (`user_config` plus `mcp_config.env`), both plugin manifests, and the README Configuration table together.
 
 ### Server identity, instructions, and lifecycle
 
@@ -247,6 +253,7 @@ await createApp({
   name: 'art-institute-chicago-mcp-server',
   title: 'art-institute-chicago-mcp-server',
   sessionMode: 'stateless',
+  usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' },
   tools: allToolDefinitions,
   resources: allResourceDefinitions,
   skills: 'skills',
@@ -284,7 +291,7 @@ Unused here: `ctx.state` (the response cache is in-process and shared across ten
 
 Handlers throw — the framework catches, classifies, and formats.
 
-**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
+**Recommended: typed error contract.** Declare `errors: [{ reason, code, when, recovery, retryable?, severity?, thrownBy? }]` on `tool()` / `resource()` to receive `ctx.fail(reason, …)` typed against the reason union. TypeScript catches typos at compile time, `data.reason` is auto-populated for observability, linter enforces conformance against the handler body. `recovery` is required (≥ 5 words, lint-validated) — the single source of truth for the agent's next move. The framework puts it on the wire whenever a failure carrying that `reason` arrives without a hint — a bare `ctx.fail('reason')` or a service throw with `data: { reason }` — as `data.recovery.hint`, mirrored into `content[]` text unless the message already contains it verbatim; override with an explicit `{ recovery: { hint: '...' } }` when dynamic runtime context matters. A declared `retryable` reaches the same failures the same way, as `data.retryable`, unless the throw sets its own. Every error envelope also carries `data.requestId`, the id the server's log records for that call carry, and `content[]` closes with `(reason … · request <id>)`. Mark an entry the service layer throws with `thrownBy: 'service'` so `error-contract-unthrown` skips it — lint-only metadata, nothing at runtime reads it. Baseline codes (`InternalError`, `ServiceUnavailable`, `Timeout`, `ValidationError`, `SerializationError`, `RequestCancelled`) bubble freely and don't need declaring.
 
 ```ts
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -316,13 +323,13 @@ throw new Error('Item not found');           // → NotFound
 throw new Error('Invalid query format');     // → ValidationError
 
 // McpError — when no factory exists for the code
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', { pool: 'primary' });
 ```
 
 See framework CLAUDE.md and the `api-errors` skill for the full auto-classification table, all available factories, and the contract reference.
 
-**This server's contracts.** Every tool and the resource declare `rate_limited` (`RateLimited`, retryable), `request_blocked` (`Forbidden`), and `upstream_rejected_query` (`InternalError`) inline with `thrownBy: 'service'`; `code` and `when` match across definitions, and each `recovery` names that tool's own levers. Caller-input reasons (`page_beyond_window`, `invalid_year_range`, `invalid_date_range`, `query_or_ids_required`, `query_and_ids_conflict`) are `ValidationError` with `severity: 'notice'`. Upstream 5xx, timeouts, and unreadable bodies bubble as baseline `ServiceUnavailable` / `Timeout`. `docs/design.md` § Request boundary maps each upstream response to its reason.
+**This server's contracts.** Every tool and the resource declare `rate_limited` (`RateLimited`, retryable), `request_blocked` (`Forbidden`), and `upstream_rejected_query` (`InternalError`) inline with `thrownBy: 'service'`; `code` and `when` match across definitions, and each `recovery` names that tool's own levers. Caller-input reasons (`page_beyond_window`, `invalid_year_range`, `conflicting_acquisition_year`, `invalid_date_range`, `query_or_ids_required`, `query_and_ids_conflict`) are `ValidationError` with `severity: 'notice'`. Upstream 5xx, timeouts, and unreadable bodies bubble as baseline `ServiceUnavailable` / `Timeout`. `docs/design.md` § Request boundary maps each upstream response to its reason.
 
 ---
 
@@ -332,7 +339,7 @@ See framework CLAUDE.md and the `api-errors` skill for the full auto-classificat
 src/
   index.ts                              # createApp(): identity, instructions, service setup/teardown
   config/
-    server-config.ts                    # AIC_CONTACT, AIC_REQUESTS_PER_MINUTE (Zod schema)
+    server-config.ts                    # AIC_CLAMP_LIMITS, AIC_CONTACT, AIC_REQUESTS_PER_MINUTE (Zod schema)
   services/
     aic/
       aic-service.ts                    # AicService: request boundary, pacer, retry, cache (init/accessor pattern)
@@ -343,6 +350,7 @@ src/
       types.ts                          # Domain types
   mcp-server/
     tools/
+      result-limit.ts                   # Limit validation, clamp notices and metrics
       artwork-output.ts                 # Artwork output schema and markdown shared by the artwork tools
       definitions/
         index.ts                        # allToolDefinitions barrel
@@ -359,8 +367,9 @@ skills/
   art-institute-chicago-guide/SKILL.md  # Published Agent Skill, served via createApp({ skills })
 tests/
   fixtures/                             # Upstream payloads, service and tool kits
-  config/ services/ tools/ resources/   # Tests mirroring src/
+  config/ services/ tools/ resources/    # Tests mirroring src/
   scripts/                              # Bundle-cleaner and packaging-check selectors
+  smoke/                                # Stdio startup and usage reporting
 ```
 
 ---
@@ -450,7 +459,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run audit:fix` | `bun audit fix` — upgrade vulnerable packages to the lowest safe version within existing ranges (`--dry-run` previews, `--latest` rewrites ranges). First response when `devcheck` flags a transitive advisory; then `bun update <name>`, then `bun dedupe` |
 | `bun run audit:refresh` | Delete `bun.lock` and reinstall. Last resort after `audit:fix`, `bun update <name>`, and `bun dedupe` — re-resolves every ranged dep (the framework pin included) and rewrites the lockfile as `lockfileVersion: 2` |
 | `bun run lint:mcp` | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging` | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging` | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills` | Print the skill registry |
 | `bun run tree` | Generate directory structure doc |
 | `bun run format` | Auto-fix formatting (safe fixes only) |
@@ -472,11 +481,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; and build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources. A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`npm run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs — `framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and `SKILL.md` anywhere (a `skills/` deeper in a package is runtime code and stays); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites — a `test/`, `tests/`, or `__tests__/` directory at a package's root, and `*.test.*` and `*.spec.*` scripts anywhere (a `tests/` deeper in a package can be runtime code and stays). A server using DataCanvas therefore ships a portable bundle without the DuckDB native — `@duckdb/node-api` is an optional peer loaded lazily, so canvas tools report an actionable install hint and every other tool works normally. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -518,7 +527,7 @@ security: false                            # optional — true ONLY for a source
 ```ts
 // Framework — z is re-exported, no separate zod import needed
 import { tool, z } from '@cyanheads/mcp-ts-core';
-import { McpError, JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 
 // Server's own code — via path alias
 import { getAicService } from '@/services/aic/aic-service.js';
@@ -528,7 +537,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for logging, `ctx.state` for storage
@@ -544,7 +553,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 - [ ] Licensed text carries its terms: `license_text` on every artwork, artist, exhibition, and audio-guide result, `description_attribution` with description text, `source_citation` with audio-guide content, `publication_license_text` and `publication_citation` with publication sections
 - [ ] A new or renamed tool is reflected in the `createApp()` `instructions` (under 2,048 characters), the README, and `docs/design.md`
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`

@@ -331,7 +331,7 @@ describe('artic_search_artworks request', () => {
   });
 
   it.each([
-    ['limit', '1001', 'Too big: expected number to be <=1000'],
+    ['limit', '-1', 'Too small: expected number to be >=0'],
     ['artist_id', '0', 'Too small: expected number to be >0'],
     ['artist_id', '2.5', 'Invalid input: expected int, received number'],
     ['year_from', '-8001', 'Too small: expected number to be >=-8000'],
@@ -777,6 +777,90 @@ describe('artic_search_artworks request', () => {
   });
 });
 
+describe('artic_search_artworks acquisition_year', () => {
+  it.each(['', '   '])('treats a blank %j as an omitted filter', async (acquisition_year) => {
+    const fetchFake = emptyResults();
+    expect((await search({ acquisition_year })).isError).toBeUndefined();
+    expect(bodyOf(fetchFake)).toEqual({ page: 1, limit: 10, fields: FIELDS });
+  });
+
+  it.each([
+    { acquired_from: 1933 },
+    { acquired_to: 1945 },
+    { acquired_from: 1933, acquired_to: 1945 },
+  ])('rejects unrecorded with %j before I/O and explains both alternatives', async (bounds) => {
+    const fetchFake = emptyResults();
+    const result = await search({ acquisition_year: 'unrecorded', ...bounds });
+    const error = errorOf(result);
+    const hint =
+      'Remove acquired_from and acquired_to to find works with no recorded acquisition year, or omit acquisition_year to search by range.';
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('conflicting_acquisition_year');
+    expect(error.data.recovery?.hint).toBe(hint);
+    expect(contentText(result)).toContain(hint);
+    expect(fetchFake).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      { acquisition_year: 'recorded' },
+      'Drop acquisition_year "recorded" to include works without a recorded acquisition year.',
+    ],
+    [
+      { acquisition_year: 'unrecorded' },
+      'Drop acquisition_year "unrecorded" to include works with a recorded acquisition year.',
+    ],
+    [
+      { acquisition_year: 'recorded', acquired_to: 1945 },
+      'Works with no recorded acquisition fiscal year are excluded. Drop acquired_from/acquired_to and acquisition_year to include them.',
+    ],
+  ] as const)('gives actionable zero-hit guidance for %j', async (input, hint) => {
+    emptyResults();
+    const result = await search({ ...input, limit: 0 });
+    expect(structuredOf<SearchRun>(result).notice).toBe(`No artworks matched. ${hint}`);
+    expect(contentText(result)).toContain(hint);
+  });
+
+  it('counts matches with recorded years inside a range and reports how to include missing years', async () => {
+    const fetchFake = serve(
+      searchEnvelope([], 2, {
+        aggregations: { department: { buckets: [{ key: 'Textiles', doc_count: 2 }] } },
+      }),
+    );
+    const result = await search({
+      acquisition_year: 'recorded',
+      acquired_from: 1933,
+      limit: 0,
+      facets: ['department'],
+    });
+    expect(filtersOf(fetchFake)).toContainEqual({ exists: { field: 'fiscal_year' } });
+    expect(structuredOf<SearchRun>(result)).toMatchObject({
+      totalCount: 2,
+      shown: 0,
+      facets: { department: [{ value: 'Textiles', count: 2 }] },
+      notice: expect.stringContaining('Drop acquired_from/acquired_to and acquisition_year'),
+    });
+    expect(contentText(result)).toContain('Textiles (2)');
+    expect(contentText(result)).toContain('Drop acquired_from/acquired_to and acquisition_year');
+  });
+
+  it('keeps the exclusion at the page cap and past the last match', async () => {
+    const fetchFake = installAicService(scriptedFetch(numberedSearch(100, artworkRecord)));
+    const input = { acquisition_year: 'unrecorded', limit: 100 };
+    const full = await search(input);
+    expect(structuredOf<SearchRun>(full).artworks).toHaveLength(100);
+    expect(contentText(full)).toContain('(id 100)');
+    const past = await search({ ...input, page: 2 });
+    expect(structuredOf<SearchRun>(past).notice).toContain('past the last match');
+    expect(contentText(past)).toContain('past the last match');
+    for (const call of [0, 1]) {
+      expect(bodyOf(fetchFake, call).query).toEqual({
+        bool: { must_not: [{ exists: { field: 'fiscal_year' } }] },
+      });
+    }
+  });
+});
+
 // --- Provenance -----------------------------------------------------------------------
 
 describe('artic_search_artworks provenance', () => {
@@ -817,12 +901,14 @@ describe('artic_search_artworks provenance', () => {
 
 describe('artic_search_artworks validation', () => {
   it.each([
-    ['limit 1001', { limit: 1001 }, 'limit'],
+    ['a noncanonical limit', { limit: '01001' }, 'limit'],
     ['a negative limit', { limit: -1 }, 'limit'],
     ['page 0', { page: 0 }, 'page'],
     ['page 1001', { page: 1001 }, 'page'],
     ['an unknown sort', { sort: 'newest' }, 'sort'],
     ['an unknown provenance', { provenance: 'complete' }, 'provenance'],
+    ['an unknown acquisition_year', { acquisition_year: 'missing' }, 'acquisition_year'],
+    ['a numeric acquisition_year', { acquisition_year: 1945 }, 'acquisition_year'],
     ['a boolean provenance', { provenance: true }, 'provenance'],
     ['an unknown facet', { facets: 'department,bogus' }, 'facets'],
     ['artist_id 0', { artist_id: 0 }, 'artist_id'],
@@ -1827,23 +1913,16 @@ describe('artic_search_artworks format', () => {
 // --- Response size ----------------------------------------------------------------------------
 
 describe('artic_search_artworks response size', () => {
-  /** The `limit` maximum the tool advertises in its input JSON Schema. */
-  const advertisedLimitMax = (): number => {
-    const limit = z.toJSONSchema(searchArtworks.input, { io: 'input' }).properties?.limit;
-    if (typeof limit !== 'object' || limit.maximum === undefined) {
-      throw new Error('limit advertises no maximum');
-    }
-    return limit.maximum;
-  };
-
   it('returns a full page of 100 of the heaviest catalog rows whole, with seven facets', async () => {
-    expect(advertisedLimitMax()).toBe(1000);
+    expect(
+      z.toJSONSchema(searchArtworks.input, { io: 'input' }).properties?.limit,
+    ).not.toHaveProperty('maximum');
     const upstreamRows = heaviestArtworkRows(100);
     const fetchFake = serve(
       searchEnvelope(upstreamRows, 5000, { aggregations: longestFacetAggregations() }),
     );
     const result = await search({
-      limit: advertisedLimitMax(),
+      limit: 1000,
       facets: [
         'department',
         'artwork_type',
@@ -1905,10 +1984,11 @@ describe('artic_search_artworks upstream failures', () => {
     expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
-  it('declares the five contract reasons with their codes', () => {
+  it('declares the six contract reasons with their codes', () => {
     expect(searchArtworks.errors?.map((entry) => [entry.reason, entry.code])).toEqual([
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['invalid_year_range', JsonRpcErrorCode.ValidationError],
+      ['conflicting_acquisition_year', JsonRpcErrorCode.ValidationError],
       ['rate_limited', JsonRpcErrorCode.RateLimited],
       ['request_blocked', JsonRpcErrorCode.Forbidden],
       ['upstream_rejected_query', JsonRpcErrorCode.InternalError],

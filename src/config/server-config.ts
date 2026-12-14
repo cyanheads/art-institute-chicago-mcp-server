@@ -1,6 +1,5 @@
 /**
- * @fileoverview Server-specific configuration: the contact sent in the
- * `AIC-User-Agent` header and the outbound request budget for the Art Institute API.
+ * @fileoverview Art Institute API contact, request budget and tool limit policy.
  * @module config/server-config
  */
 
@@ -8,6 +7,10 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { parseEnvConfig } from '@cyanheads/mcp-ts-core/config';
 
 const ServerConfigSchema = z.object({
+  clampLimits: z
+    .stringbool()
+    .default(true)
+    .describe('Cap oversized limits and disclose the applied size. Set false to reject them.'),
   contact: z
     .string()
     .trim()
@@ -38,6 +41,7 @@ let _config: ServerConfig | undefined;
 /** Lazily parse and cache the server config from the environment. */
 export function getServerConfig(): ServerConfig {
   _config ??= parseEnvConfig(ServerConfigSchema, {
+    clampLimits: 'AIC_CLAMP_LIMITS',
     contact: 'AIC_CONTACT',
     requestsPerMinute: 'AIC_REQUESTS_PER_MINUTE',
   });

@@ -27,6 +27,7 @@ import {
   YEAR_MIN,
 } from '@/services/aic/aic-text.js';
 import { artworkSummaryShape, summaryLines, titleText, yesNo } from '../artwork-output.js';
+import { clampNotice, limitInput } from '../result-limit.js';
 
 /** Every vocabulary filter, in field table order, then artist; each value facet passes back as its filter. */
 const FACETS = [...VOCABULARY_FILTERS, 'artist'] as const;
@@ -106,6 +107,9 @@ const SearchInput = z.object({
   acquired_to: numberInput(z.number().int().min(ACQUIRED_MIN).max(YEAR_MAX).optional()).describe(
     'Latest fiscal year in which the museum acquired the work (acquisition_fiscal_year), inclusive. Works with no recorded acquisition year never match.',
   ),
+  acquisition_year: blankAsUnset(z.enum(['recorded', 'unrecorded']).optional()).describe(
+    'Filter by whether the museum records an acquisition fiscal year. Use recorded for works with a year or unrecorded for works without one. Omit acquired_from and acquired_to with unrecorded.',
+  ),
   provenance: blankAsUnset(z.enum(['recorded', 'unrecorded']).optional()).describe(
     'recorded keeps only works whose record carries provenance text; unrecorded keeps only works whose record carries none. The filter reads whether text is present, which says nothing about whether the provenance is complete. With acquired_from or acquired_to, works with no recorded acquisition year are still left out.',
   ),
@@ -131,8 +135,8 @@ const SearchInput = z.object({
   page: numberInput(z.number().int().min(1).max(SEARCH_WINDOW).default(1)).describe(
     'Page to return (1-based). A page must start within the first 1,000 matches; one that crosses match 1,000 holds only the rows up to it.',
   ),
-  limit: numberInput(z.number().int().min(0).max(1000).default(10)).describe(
-    `Requested rows per page (0-1,000); at most ${PAGE_MAX} are returned. 0 returns only totalCount and facets.`,
+  limit: limitInput(10, 0).describe(
+    `Requested rows per page. At most ${PAGE_MAX} are returned. 0 returns only totalCount and facets.`,
   ),
 });
 
@@ -269,12 +273,21 @@ export const searchArtworks = tool('artic_search_artworks', {
         'Set year_from at or below year_to and acquired_from at or below acquired_to; use negative years for BCE, for example year_from -500.',
     },
     {
+      reason: 'conflicting_acquisition_year',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'acquisition_year is unrecorded with acquired_from or acquired_to.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Remove acquired_from and acquired_to to find works with no recorded acquisition year, or omit acquisition_year to search by range.',
+    },
+    {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       when: 'The Art Institute API throttled this server and retries ran out, or the shared request queue could not start the call in time.',
       retryable: true,
       recovery:
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then retry artic_search_artworks. Request one page at a time and use facets for counts.',
       thrownBy: 'service',
     },
     {
@@ -320,6 +333,14 @@ export const searchArtworks = tool('artic_search_artworks', {
         `year_from ${input.year_from} is later than year_to ${input.year_to}.`,
       );
     }
+    const hasAcquisitionRange =
+      input.acquired_from !== undefined || input.acquired_to !== undefined;
+    if (hasAcquisitionRange && input.acquisition_year === 'unrecorded') {
+      throw ctx.fail(
+        'conflicting_acquisition_year',
+        'acquisition_year "unrecorded" conflicts with acquired_from or acquired_to because a range requires a recorded year.',
+      );
+    }
     if (
       input.acquired_from !== undefined &&
       input.acquired_to !== undefined &&
@@ -337,11 +358,7 @@ export const searchArtworks = tool('artic_search_artworks', {
     ctx.enrich.total(result.total);
     ctx.enrich({ shown });
 
-    const fragments: string[] = [];
-    if (requestedLimit > input.limit)
-      fragments.push(
-        `Applied limit ${input.limit} to requested limit ${requestedLimit}; keep the same requested limit on subsequent pages.`,
-      );
+    const fragments = clampNotice(ctx, searchArtworks.name, requestedLimit, input.limit);
     if (result.total === 0) {
       fragments.push(...zeroHitFragments(input));
     } else if (input.limit === 0) {
@@ -357,9 +374,15 @@ export const searchArtworks = tool('artic_search_artworks', {
     } else {
       fragments.push(...windowNotices(result.total, input.page, input.limit));
     }
-    if (input.acquired_from !== undefined || input.acquired_to !== undefined) {
+    if (hasAcquisitionRange) {
       fragments.push(
-        'Works with no recorded acquisition fiscal year are excluded; drop acquired_from/acquired_to to include them.',
+        input.acquisition_year === 'recorded'
+          ? 'Works with no recorded acquisition fiscal year are excluded. Drop acquired_from/acquired_to and acquisition_year to include them.'
+          : 'Works with no recorded acquisition fiscal year are excluded; drop acquired_from/acquired_to to include them.',
+      );
+    } else if (result.total === 0 && input.acquisition_year) {
+      fragments.push(
+        `Drop acquisition_year "${input.acquisition_year}" to include works ${input.acquisition_year === 'recorded' ? 'without' : 'with'} a recorded acquisition year.`,
       );
     }
     const notice = fragments.join(' ');

@@ -19,6 +19,7 @@ import {
   windowNotices,
 } from '@/services/aic/aic-text.js';
 import { titleText, yesNo } from '../artwork-output.js';
+import { clampNotice, limitInput } from '../result-limit.js';
 
 const SOURCE_CITATION =
   'Audio guide content © Art Institute of Chicago and third parties, https://www.artic.edu/terms';
@@ -40,8 +41,8 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
     page: numberInput(z.number().int().min(1).max(1000).default(1)).describe(
       'Page to return (1-based). A page must start within the first 1,000 matches; one that crosses match 1,000 holds only the rows up to it.',
     ),
-    limit: numberInput(z.number().int().min(1).max(1000).default(2)).describe(
-      `Requested stops per page (1-1,000); at most ${PAGE_MAX} are returned, each with its whole transcript.`,
+    limit: limitInput(2).describe(
+      `Requested stops per page. At most ${PAGE_MAX} are returned, each with its whole transcript.`,
     ),
   }),
   output: z.object({
@@ -118,7 +119,7 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
       when: 'The Art Institute API throttled this server and retries ran out, or the shared request queue could not start the call in time.',
       retryable: true,
       recovery:
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then retry artic_search_audio_guide. Request one page at a time and reuse transcripts you already have.',
       thrownBy: 'service',
     },
     {
@@ -164,20 +165,21 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
     ctx.enrich.total(result.total);
     ctx.enrich({ shown });
 
-    let notice = '';
+    const fragments = clampNotice(ctx, searchAudioGuide.name, requestedLimit, input.limit);
     if (result.total === 0) {
-      notice =
-        "No audio-guide stops matched. Try the artwork's title or the artist's surname; for a known work, artic_get_artworks lists related_media.";
+      fragments.push(
+        "No audio-guide stops matched. Try the artwork's title or the artist's surname; for a known work, artic_get_artworks lists related_media.",
+      );
     } else if (shown === 0) {
-      notice = `Page ${input.page} is past the last match (${result.total} total); request a lower page.`;
+      fragments.push(
+        `Page ${input.page} is past the last match (${result.total} total); request a lower page.`,
+      );
     } else if (paging.next_page !== undefined) {
-      notice = `More matches: call again with page ${paging.next_page}.`;
+      fragments.push(`More matches: call again with page ${paging.next_page}.`);
     } else {
-      notice = windowNotices(result.total, input.page, input.limit).join(' ');
+      fragments.push(...windowNotices(result.total, input.page, input.limit));
     }
-    if (requestedLimit > input.limit)
-      notice =
-        `Applied limit ${input.limit} to requested limit ${requestedLimit}; keep the same requested limit on subsequent pages. ${notice}`.trim();
+    const notice = fragments.join(' ');
     if (paging.has_more) ctx.enrich.truncated({ shown, cap: input.limit, guidance: notice });
     else if (notice) ctx.enrich.notice(notice);
 

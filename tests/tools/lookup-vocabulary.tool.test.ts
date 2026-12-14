@@ -213,7 +213,7 @@ describe('artic_lookup_vocabulary input', () => {
     ['a missing vocabulary', {}, 'vocabulary'],
     ['contains over 60 characters', { vocabulary: 'style', contains: 'x'.repeat(61) }, 'contains'],
     ['limit 0', { vocabulary: 'style', limit: 0 }, 'limit'],
-    ['limit 1001', { vocabulary: 'style', limit: 1001 }, 'limit'],
+    ['a noncanonical limit', { vocabulary: 'style', limit: '01001' }, 'limit'],
     ['a fractional limit', { vocabulary: 'style', limit: 2.5 }, 'limit'],
     ['a limit string in exponent form', { vocabulary: 'style', limit: '1e2' }, 'limit'],
     [

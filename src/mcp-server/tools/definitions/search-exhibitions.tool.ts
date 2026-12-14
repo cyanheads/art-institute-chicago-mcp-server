@@ -11,6 +11,7 @@ import { markdownImage } from '@cyanheads/mcp-ts-core/utils';
 import { getAicService } from '@/services/aic/aic-service.js';
 import {
   blankAsUnset,
+  booleanInput,
   inlineSafe,
   numberInput,
   PAGE_MAX,
@@ -21,17 +22,14 @@ import {
   windowNotices,
 } from '@/services/aic/aic-text.js';
 import { titleText, yesNo } from '../artwork-output.js';
+import { clampNotice, limitInput } from '../result-limit.js';
 
 const WHEN = ['any', 'current', 'upcoming', 'past'] as const;
 const SORTS = ['relevance', 'start_desc', 'start_asc'] as const;
 
 const ExhibitionSchema = z
   .object({
-    id: z
-      .number()
-      .describe(
-        'Exhibition id; no tool fetches an exhibition by id, so each row carries the full record.',
-      ),
+    id: z.number().describe('Exhibition id. No tool fetches an exhibition by id.'),
     title: z.string().describe('Exhibition title; empty when the museum lists none.'),
     status: z
       .string()
@@ -74,7 +72,7 @@ const ExhibitionSchema = z
               .string()
               .optional()
               .describe(
-                "Artwork title; absent when the museum's id and title lists do not pair up.",
+                'Artwork title, only when include_artwork_titles is true and the museum supplies a matching title.',
               ),
           })
           .describe('One artwork shown.'),
@@ -128,7 +126,7 @@ function exhibitionLines(exhibition: Exhibition): string[] {
 export const searchExhibitions = tool('artic_search_exhibitions', {
   title: 'Search exhibitions',
   description:
-    'Search Art Institute of Chicago exhibitions by text, date, artwork_id, or artist_id. Relationship filters cover recorded museum links; an absent link does not prove an artwork or artist never appeared in a show. For the full exhibition record of one artwork, read the exhibition_history section of artic_get_artworks. Results carry dates, gallery, summary, web page, and listed artworks. Pass artwork ids to artic_get_artworks for full records.',
+    'Search Art Institute of Chicago exhibitions by text, date, artwork_id, or artist_id. Relationship filters cover recorded museum links. An absent link does not prove an artwork or artist never appeared in a show. For the full exhibition record of one artwork, read the exhibition_history section of artic_get_artworks. Results carry dates, gallery, summary, web page, and listed artwork ids. Set include_artwork_titles to true for titles. Pass artwork ids to artic_get_artworks for full records.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     artwork_id: numberInput(z.number().int().positive().optional()).describe(
@@ -152,11 +150,14 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(
       'relevance ranks by query text; start_desc and start_asc sort by opening date. Defaults to relevance with a query, else start_desc; relevance without a query sorts as start_desc.',
     ),
+    include_artwork_titles: booleanInput(z.boolean().default(false)).describe(
+      'Include titles alongside listed artwork ids when the museum supplies matching titles. The default returns ids alone in museum order.',
+    ),
     page: numberInput(z.number().int().min(1).max(1000).default(1)).describe(
       'Page to return (1-based). A page must start within the first 1,000 matches; one that crosses match 1,000 holds only the rows up to it.',
     ),
-    limit: numberInput(z.number().int().min(1).max(1000).default(10)).describe(
-      `Requested exhibitions per page (1-1,000); at most ${PAGE_MAX} are returned.`,
+    limit: limitInput(10).describe(
+      `Requested exhibitions per page. At most ${PAGE_MAX} are returned.`,
     ),
   }),
   output: z.object({
@@ -212,7 +213,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
       when: 'The Art Institute API throttled this server and retries ran out, or the shared request queue could not start the call in time.',
       retryable: true,
       recovery:
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then retry artic_search_exhibitions. Space out page requests and reuse results.',
       thrownBy: 'service',
     },
     {
@@ -264,6 +265,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
         when: input.when,
         date_from: input.date_from,
         date_to: input.date_to,
+        include_artwork_titles: input.include_artwork_titles,
         sort: input.sort ?? (input.query ? 'relevance' : 'start_desc'),
         page: input.page,
         limit: input.limit,
@@ -275,11 +277,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
     ctx.enrich.total(result.total);
     ctx.enrich({ shown });
 
-    const fragments: string[] = [];
-    if (requestedLimit > input.limit)
-      fragments.push(
-        `Applied limit ${input.limit} to requested limit ${requestedLimit}; keep the same requested limit on subsequent pages.`,
-      );
+    const fragments = clampNotice(ctx, searchExhibitions.name, requestedLimit, input.limit);
     if (result.total === 0) {
       fragments.push('No exhibitions matched.');
       const relationships: string[] = [];

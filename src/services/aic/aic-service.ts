@@ -172,8 +172,8 @@ const SECTION_FIELDS: Record<ArtworkSection, readonly string[]> = {
 const AGENT_FIELDS =
   'id,title,sort_title,alt_titles,is_artist,agent_type_title,birth_date,death_date,description,ulan_id';
 
-const EXHIBITION_FIELDS =
-  'id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artwork_titles,artist_ids,is_featured';
+const exhibitionFields = (includeTitles: boolean) =>
+  `id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids${includeTitles ? ',artwork_titles' : ''},artist_ids,is_featured`;
 
 const MOBILE_SOUND_FIELDS = 'id,title,web_url,transcript';
 
@@ -214,6 +214,8 @@ export interface ArtworkSearchParams {
   acquired_from?: number | undefined;
   /** Latest acquisition fiscal year (`fiscal_year`), inclusive. */
   acquired_to?: number | undefined;
+  /** Presence of the museum's acquisition fiscal year. */
+  acquisition_year?: 'recorded' | 'unrecorded' | undefined;
   artist?: string | undefined;
   artist_id?: number | undefined;
   artwork_type?: string | undefined;
@@ -316,6 +318,7 @@ export interface ExhibitionSearchParams {
   artwork_id?: number | undefined;
   date_from?: string | undefined;
   date_to?: string | undefined;
+  include_artwork_titles?: boolean | undefined;
   limit: number;
   page: number;
   query?: string | undefined;
@@ -408,6 +411,7 @@ export class AicService {
     const facets = params.facets ?? [];
     const mustNot = [...(fieldSort?.mustNot ?? [])];
     if (params.provenance === 'unrecorded') mustNot.push(HAS_PROVENANCE);
+    if (params.acquisition_year === 'unrecorded') mustNot.push(HAS_FISCAL_YEAR);
     const body = {
       ...(fieldSort ? {} : rankingParam(params.query)),
       ...boolQuery(must, artworkFilters(params), mustNot),
@@ -499,7 +503,7 @@ export class AicService {
     return { license_text, texts: items };
   }
 
-  /** Name search over agents (artists, cultures, organizations); all words must match. */
+  /** Agent names must match all search words except common English words the index ignores. */
   async searchAgents(params: AgentSearchParams, ctx: Context): Promise<AgentSearchResult> {
     const filter: unknown[] = [];
     if (params.artists_only) filter.push({ term: { is_artist: true } });
@@ -583,6 +587,7 @@ export class AicService {
     ctx: Context,
   ): Promise<ExhibitionSearchResult> {
     const relevance = params.sort === 'relevance' && params.query !== undefined;
+    const includeTitles = params.include_artwork_titles === true;
     const must = params.query ? [simpleQuery(params.query)] : [];
     const filter: unknown[] = [...whenFilters(params.when)];
     if (params.date_from) filter.push(runEndsFrom(params.date_from));
@@ -601,7 +606,7 @@ export class AicService {
         ? {}
         : { sort: [{ aic_start_at: { order: sortApplied === 'start_asc' ? 'asc' : 'desc' } }] }),
       ...pageWindow(params.page, params.limit).request,
-      fields: EXHIBITION_FIELDS,
+      fields: exhibitionFields(includeTitles),
     };
     const envelope = await this.#search<RawExhibition>(
       '/exhibitions/search',
@@ -611,14 +616,14 @@ export class AicService {
     );
     const iiifUrl = iiifBase(envelope);
     return {
-      exhibitions: records(envelope).map((raw) => toExhibition(raw, iiifUrl)),
+      exhibitions: records(envelope).map((raw) => toExhibition(raw, iiifUrl, includeTitles)),
       license_text: licenseText(envelope),
       sort_applied: sortApplied,
       total: totalOf(envelope),
     };
   }
 
-  /** Text search over mobile audio-guide stops (titles and transcripts); all words must match. */
+  /** Search audio-guide stops with common English words removed from the required terms. */
   async searchMobileSounds(
     params: AudioGuideSearchParams,
     ctx: Context,
@@ -1152,8 +1157,9 @@ function fieldSortClauses(sort: Exclude<ArtworkSort, 'relevance'>): {
 
 /** The record carries provenance text: every record that has the field holds text (Design Decision 47). */
 const HAS_PROVENANCE = { exists: { field: 'provenance_text' } };
+const HAS_FISCAL_YEAR = { exists: { field: 'fiscal_year' } };
 
-/** The required filter clauses; `provenance: 'unrecorded'` excludes instead, so it is not among them. */
+/** Required clauses only. Missing fields are handled in must_not. */
 function artworkFilters(params: ArtworkSearchParams): unknown[] {
   const filter: unknown[] = [];
   if (params.artist) {
@@ -1182,6 +1188,7 @@ function artworkFilters(params: ArtworkSearchParams): unknown[] {
     });
   }
   if (params.provenance === 'recorded') filter.push(HAS_PROVENANCE);
+  if (params.acquisition_year === 'recorded') filter.push(HAS_FISCAL_YEAR);
   if (params.public_domain_only) filter.push({ term: { is_public_domain: true } });
   if (params.on_view_only) filter.push({ term: { is_on_view: true } });
   if (params.has_image) filter.push({ exists: { field: 'image_id' } });
@@ -1415,10 +1422,16 @@ function toSampleWork(source: Partial<RawArtwork> | undefined): SampleWork[] {
   ];
 }
 
-function toExhibition(raw: RawExhibition, iiifUrl: string): Exhibition {
-  const artworkIds = integerList(raw.artwork_ids);
-  const artworkTitles = Array.isArray(raw.artwork_titles) ? raw.artwork_titles : [];
-  const paired = artworkTitles.length === artworkIds.length;
+function toExhibition(raw: RawExhibition, iiifUrl: string, includeTitles: boolean): Exhibition {
+  const artworkIds = Array.isArray(raw.artwork_ids) ? raw.artwork_ids : [];
+  const titles = includeTitles && Array.isArray(raw.artwork_titles) ? raw.artwork_titles : [];
+  const artworks: Exhibition['artworks'] = [];
+  // Pair at the raw index so a rejected id cannot shift the following titles.
+  for (const [index, id] of artworkIds.entries()) {
+    if (typeof id !== 'number' || !Number.isSafeInteger(id) || id <= 0) continue;
+    const title = titles.length === artworkIds.length ? htmlField(titles[index]) : undefined;
+    artworks.push(title === undefined ? { id } : { id, title });
+  }
   const imageId = iiifImageId(raw.image_id);
   return {
     id: raw.id,
@@ -1433,11 +1446,8 @@ function toExhibition(raw: RawExhibition, iiifUrl: string): Exhibition {
       image_url: imageId ? iiifImageUrl(iiifUrl, imageId, 843) : httpUrl(raw.image_url),
       is_featured: typeof raw.is_featured === 'boolean' ? raw.is_featured : undefined,
     }),
-    artwork_count: artworkIds.length,
-    artworks: artworkIds.map((id, index) => {
-      const title = paired ? htmlField(artworkTitles[index]) : undefined;
-      return title === undefined ? { id } : { id, title };
-    }),
+    artwork_count: artworks.length,
+    artworks,
     artist_ids: integerList(raw.artist_ids),
   };
 }

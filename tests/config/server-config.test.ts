@@ -4,6 +4,7 @@
  * @module tests/config/server-config.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const DEFAULT_CONTACT = 'https://github.com/cyanheads/art-institute-chicago-mcp-server';
@@ -16,8 +17,9 @@ async function loadConfig() {
 
 describe('getServerConfig', () => {
   beforeEach(() => {
-    vi.stubEnv('AIC_CONTACT', undefined as unknown as string);
-    vi.stubEnv('AIC_REQUESTS_PER_MINUTE', undefined as unknown as string);
+    vi.stubEnv('AIC_CONTACT', undefined);
+    vi.stubEnv('AIC_REQUESTS_PER_MINUTE', undefined);
+    vi.stubEnv('AIC_CLAMP_LIMITS', undefined);
   });
 
   afterEach(() => {
@@ -26,15 +28,63 @@ describe('getServerConfig', () => {
 
   it('defaults the contact to the repository URL and the budget to 50 per minute', async () => {
     const getServerConfig = await loadConfig();
-    expect(getServerConfig()).toEqual({ contact: DEFAULT_CONTACT, requestsPerMinute: 50 });
+    expect(getServerConfig()).toEqual({
+      contact: DEFAULT_CONTACT,
+      requestsPerMinute: 50,
+      clampLimits: true,
+    });
   });
 
-  it('reads both values from the environment', async () => {
+  it('reads the environment including an explicit opt-out from clamping', async () => {
     vi.stubEnv('AIC_CONTACT', 'ops@example.test');
     vi.stubEnv('AIC_REQUESTS_PER_MINUTE', '30');
     const getServerConfig = await loadConfig();
-    expect(getServerConfig()).toEqual({ contact: 'ops@example.test', requestsPerMinute: 30 });
+    vi.stubEnv('AIC_CLAMP_LIMITS', 'false');
+    expect(getServerConfig()).toEqual({
+      contact: 'ops@example.test',
+      requestsPerMinute: 30,
+      clampLimits: false,
+    });
   });
+
+  it('rejects an invalid clamp setting at startup', async () => {
+    vi.stubEnv('AIC_CLAMP_LIMITS', 'sometimes');
+    const getServerConfig = await loadConfig();
+    expect(() => getServerConfig()).toThrow(/AIC_CLAMP_LIMITS/);
+  });
+
+  it.each(['true', 'false'])(
+    'advertises and enforces the served caps only in strict mode (clamp=%s)',
+    async (mode) => {
+      vi.stubEnv('AIC_CLAMP_LIMITS', mode);
+      vi.resetModules();
+      const { allToolDefinitions } = await import('@/mcp-server/tools/definitions/index.js');
+      const cases = [
+        ['artic_search_artworks', {}, 0, 10, 100],
+        ['artic_search_artists', { query: 'a' }, 1, 10, 100],
+        ['artic_search_exhibitions', {}, 1, 10, 100],
+        ['artic_search_audio_guide', { query: 'a' }, 1, 2, 100],
+        ['artic_lookup_vocabulary', { vocabulary: 'style' }, 1, 25, 1000],
+      ] as const;
+      for (const [name, args, minimum, defaultLimit, cap] of cases) {
+        const tool = allToolDefinitions.find((item) => item.name === name);
+        if (!tool) throw new Error(`Missing tool ${name}`);
+        const schema = z.toJSONSchema(tool.input, { io: 'input' });
+        expect(schema.properties?.limit).toStrictEqual({
+          type: 'integer',
+          minimum,
+          default: defaultLimit,
+          description: expect.any(String),
+          ...(mode === 'false' ? { maximum: cap } : {}),
+        });
+        expect(tool.input.parse(args)).toMatchObject({ limit: defaultLimit });
+        expect(tool.input.safeParse({ ...args, limit: cap }).success).toBe(true);
+        expect(tool.input.safeParse({ ...args, limit: String(cap + 1) }).success).toBe(
+          mode === 'true',
+        );
+      }
+    },
+  );
 
   it('trims the contact', async () => {
     vi.stubEnv('AIC_CONTACT', '  ops@example.test  ');
@@ -46,7 +96,12 @@ describe('getServerConfig', () => {
     vi.stubEnv('AIC_CONTACT', '');
     vi.stubEnv('AIC_REQUESTS_PER_MINUTE', '');
     const getServerConfig = await loadConfig();
-    expect(getServerConfig()).toEqual({ contact: DEFAULT_CONTACT, requestsPerMinute: 50 });
+    vi.stubEnv('AIC_CLAMP_LIMITS', '');
+    expect(getServerConfig()).toEqual({
+      contact: DEFAULT_CONTACT,
+      requestsPerMinute: 50,
+      clampLimits: true,
+    });
   });
 
   it.each(['1', '600'])('accepts the budget bound %s', async (value) => {

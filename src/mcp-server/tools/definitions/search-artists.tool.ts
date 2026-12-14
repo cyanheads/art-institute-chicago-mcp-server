@@ -25,6 +25,7 @@ import {
 } from '@/services/aic/aic-text.js';
 import { attachWorkStats } from '@/services/aic/artist-records.js';
 import { titleText, yesNo } from '../artwork-output.js';
+import { clampNotice, limitInput } from '../result-limit.js';
 
 const STATS_DEGRADED =
   "Artwork counts could not be loaded; pass an id as artist_id to artic_search_artworks to count and list that agent's works.";
@@ -127,7 +128,7 @@ export const searchArtists = tool('artic_search_artists', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: blankAsUnset(z.string().trim().max(120).optional()).describe(
-      'Name to find, matched against names and alternate names; every word must match. Pass query or ids, not both.',
+      'Search names and alternate names. The museum ignores common English stop words such as the and of. All remaining words must match. Pass query or ids, not both.',
     ),
     ids: idListInput(
       z.array(z.number().int().positive()).max(1000).optional(),
@@ -147,8 +148,8 @@ export const searchArtists = tool('artic_search_artists', {
     page: numberInput(z.number().int().min(1).max(1000).default(1)).describe(
       'Query mode: page to return (1-based). A page must start within the first 1,000 matches; one that crosses match 1,000 holds only the rows up to it.',
     ),
-    limit: numberInput(z.number().int().min(1).max(1000).default(10)).describe(
-      `Query mode: requested agents per page (1-1,000); at most ${PAGE_MAX} are returned.`,
+    limit: limitInput(10).describe(
+      `Query mode: requested agents per page. At most ${PAGE_MAX} are returned.`,
     ),
   }),
   output: z.object({
@@ -252,7 +253,7 @@ export const searchArtists = tool('artic_search_artists', {
       when: 'The Art Institute API throttled this server and retries ran out, or the shared request queue could not start the call in time.',
       retryable: true,
       recovery:
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then retry artic_search_artists. Space out searches or batch known agent ids in the ids parameter.',
       thrownBy: 'service',
     },
     {
@@ -369,13 +370,12 @@ export const searchArtists = tool('artic_search_artists', {
     ctx.enrich.total(result.total);
     ctx.enrich({ shown });
 
-    const fragments: string[] = [];
-    if (requestedLimit > input.limit)
-      fragments.push(
-        `Applied limit ${input.limit} to requested limit ${requestedLimit}; keep the same requested limit on subsequent pages.`,
-      );
+    const fragments = clampNotice(ctx, searchArtists.name, requestedLimit, input.limit);
     if (result.total === 0) {
-      fragments.push('No agents matched.', 'All name words must match; try the surname alone.');
+      fragments.push(
+        'No agents matched.',
+        'Common English stop words are ignored. Try the surname alone.',
+      );
       if (input.artists_only) {
         fragments.push('Set artists_only false to include donors and organizations.');
       }

@@ -124,8 +124,8 @@ export interface RawExhibition {
   aic_end_at?: string | null;
   aic_start_at?: string | null;
   artist_ids?: number[] | null;
-  artwork_ids?: number[] | null;
-  artwork_titles?: string[] | null;
+  artwork_ids?: unknown[] | null;
+  artwork_titles?: unknown[] | null;
   gallery_title?: string | null;
   id: number;
   image_id?: string | null;
@@ -189,11 +189,7 @@ export interface ArtworkSummary {
 
 /** An opt-in heavy-text section of an artwork record. */
 export type ArtworkSection =
-  | 'description'
-  | 'provenance'
-  | 'exhibition_history'
-  | 'publication_history'
-  | 'catalogue';
+  'description' | 'provenance' | 'exhibition_history' | 'publication_history' | 'catalogue';
 
 export interface RelatedMedia {
   id: string;
@@ -308,6 +304,7 @@ export interface ArtistWorkStats {
 export interface Exhibition {
   artist_ids: number[];
   artwork_count: number;
+  /** Museum order. Titles appear only when requested and paired at the original index. */
   artworks: { id: number; title?: string }[];
   end?: string;
   gallery?: string;

@@ -233,7 +233,7 @@ describe('artic_search_artists input validation', () => {
     ['page 0', { query: 'a', page: 0 }, 'page'],
     ['page 1001', { query: 'a', page: 1001 }, 'page'],
     ['limit 0', { query: 'a', limit: 0 }, 'limit'],
-    ['limit 1001', { query: 'a', limit: 1001 }, 'limit'],
+    ['a noncanonical limit', { query: 'a', limit: '01001' }, 'limit'],
     ['a fractional limit', { query: 'a', limit: 2.5 }, 'limit'],
     ['a non-boolean artists_only', { query: 'a', artists_only: 'maybe' }, 'artists_only'],
   ])('rejects %s without calling upstream', async (_name, input, field) => {
@@ -520,7 +520,7 @@ describe('artic_search_artists paging and enrichment', () => {
       shown: 0,
       cap: 10,
       notice:
-        'No agents matched. All name words must match; try the surname alone. Set artists_only false to include donors and organizations. Or match credited names in artwork records with artic_search_artworks artist.',
+        'No agents matched. Common English stop words are ignored. Try the surname alone. Set artists_only false to include donors and organizations. Or match credited names in artwork records with artic_search_artworks artist.',
     });
     expect(paths(fetchFake)).toEqual(['/agents/search']);
   });
@@ -531,7 +531,7 @@ describe('artic_search_artists paging and enrichment', () => {
       await find({ query: 'nobody', artists_only: false, born_from: 1800 }),
     );
     expect(out.notice).toBe(
-      'No agents matched. All name words must match; try the surname alone. Widen born_from/born_to. Or match credited names in artwork records with artic_search_artworks artist.',
+      'No agents matched. Common English stop words are ignored. Try the surname alone. Widen born_from/born_to. Or match credited names in artwork records with artic_search_artworks artist.',
     );
   });
 

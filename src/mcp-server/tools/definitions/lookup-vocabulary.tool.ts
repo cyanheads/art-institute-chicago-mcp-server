@@ -13,12 +13,12 @@ import {
   booleanInput,
   containsPattern,
   inlineSafe,
-  numberInput,
   VOCABULARY_FIELDS,
   VOCABULARY_FILTERS,
 } from '@/services/aic/aic-text.js';
+import { clampNotice, limitInput } from '../result-limit.js';
 
-/** Most values one call returns: the input maximum. The terms aggregation takes it as its size directly. */
+/** Maximum terms aggregation size served in one call. */
 const LIMIT_MAX = 1000;
 
 export const lookupVocabulary = tool('artic_lookup_vocabulary', {
@@ -38,8 +38,8 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
     public_domain_only: booleanInput(z.boolean().default(false)).describe(
       'Count only public-domain artworks.',
     ),
-    limit: numberInput(z.number().int().min(1).max(LIMIT_MAX).default(25)).describe(
-      'Values to return, most common first (1-1,000). Narrow with contains for more specific values.',
+    limit: limitInput(25, 1, LIMIT_MAX).describe(
+      'Requested values, most common first. At most 1,000 are returned. Narrow with contains for more specific values.',
     ),
   }),
   output: z.object({
@@ -78,7 +78,7 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
       when: 'The Art Institute API throttled this server and retries ran out, or the shared request queue could not start the call in time.',
       retryable: true,
       recovery:
-        'Wait about a minute and retry; the Art Institute API allows about 60 requests per minute from this server, so batch ids into one artic_get_artworks call.',
+        'Wait about a minute, then retry artic_lookup_vocabulary. Reuse the returned values across searches.',
       thrownBy: 'service',
     },
     {
@@ -102,12 +102,13 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
   ],
 
   async handler(input, ctx) {
-    ctx.enrich({ truncated: false, shown: 0, cap: input.limit });
+    const cap = Math.min(input.limit, LIMIT_MAX);
+    ctx.enrich({ truncated: false, shown: 0, cap });
 
     const result = await getAicService().aggregate(
       VOCABULARY_FIELDS[input.vocabulary],
       {
-        size: input.limit,
+        size: cap,
         include: input.contains ? containsPattern(input.contains) : undefined,
         public_domain_only: input.public_domain_only,
       },
@@ -118,16 +119,14 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
       artwork_count: bucket.doc_count,
     }));
 
-    ctx.enrich({ shown: values.length });
-    if (result.sum_other_doc_count > 0) {
-      ctx.enrich.truncated({
-        shown: values.length,
-        cap: input.limit,
-        guidance:
-          input.limit === LIMIT_MAX
-            ? 'More values exist: narrow with contains.'
-            : 'More values exist: raise limit (up to 1,000) or narrow with contains.',
-      });
+    const fragments = clampNotice(ctx, lookupVocabulary.name, input.limit, cap);
+    const truncated = result.sum_other_doc_count > 0;
+    if (truncated) {
+      fragments.push(
+        cap === LIMIT_MAX
+          ? 'More values exist: narrow with contains.'
+          : 'More values exist: raise limit (up to 1,000) or narrow with contains.',
+      );
     }
     if (values.length === 0) {
       let notice = `No ${input.vocabulary} values were returned; retry artic_lookup_vocabulary, or search artic_search_artworks with query text instead.`;
@@ -137,8 +136,10 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
       } else if (input.public_domain_only) {
         notice = `No ${input.vocabulary} values were returned for public-domain works; call artic_lookup_vocabulary again without public_domain_only to count every artwork.`;
       }
-      ctx.enrich.notice(notice);
+      fragments.push(notice);
     }
+    ctx.enrich({ shown: values.length, truncated });
+    if (fragments.length) ctx.enrich.notice(fragments.join(' '));
 
     return { vocabulary: input.vocabulary, filter_param: input.vocabulary, values };
   },

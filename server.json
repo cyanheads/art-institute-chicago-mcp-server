@@ -35,6 +35,13 @@
           "default": "50"
         },
         {
+          "name": "AIC_CLAMP_LIMITS",
+          "description": "Cap oversized limits at 100 search rows or 1,000 vocabulary values. Set false to reject larger requests.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -99,6 +106,13 @@
           "format": "string",
           "isRequired": false,
           "default": "50"
+        },
+        {
+          "name": "AIC_CLAMP_LIMITS",
+          "description": "Cap oversized limits at 100 search rows or 1,000 vocabulary values. Set false to reject larger requests.",
+          "format": "boolean",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_LOG_LEVEL",

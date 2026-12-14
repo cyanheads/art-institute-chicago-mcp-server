@@ -1810,6 +1810,48 @@ describe('AicService.searchArtworks', () => {
     expect(body).not.toHaveProperty('query');
   });
 
+  it('requires a recorded acquisition year alongside bounds and missing provenance', async () => {
+    const { body } = await run({
+      acquisition_year: 'recorded',
+      acquired_from: 1933,
+      acquired_to: 1945,
+      provenance: 'unrecorded',
+    });
+    expect(body.query).toEqual({
+      bool: {
+        filter: [
+          { range: { fiscal_year: { gte: 1933, lte: 1945 } } },
+          { exists: { field: 'fiscal_year' } },
+        ],
+        must_not: [{ exists: { field: 'provenance_text' } }],
+      },
+    });
+  });
+
+  it('keeps both missing-field exclusions alongside date sort and counts-only facets', async () => {
+    const { body } = await run({
+      acquisition_year: 'unrecorded',
+      provenance: 'unrecorded',
+      sort: 'date_desc',
+      limit: 0,
+      facets: ['department'],
+    });
+    expect(body).toMatchObject({
+      limit: 0,
+      query: {
+        bool: {
+          must_not: [
+            { range: { date_start: { lt: -8000 } } },
+            { range: { date_start: { gt: 2100 } } },
+            { exists: { field: 'provenance_text' } },
+            { exists: { field: 'fiscal_year' } },
+          ],
+        },
+      },
+      aggs: { department: { terms: { field: 'department_title.keyword' } } },
+    });
+  });
+
   describe('provenance', () => {
     const HAS_TEXT = { exists: { field: 'provenance_text' } };
     const PLACEHOLDER_STARTS = [
@@ -3611,9 +3653,66 @@ describe('AicService.searchExhibitions', () => {
     expect(result.sort_applied).toBe(sort);
   });
 
-  it('maps a populated exhibition, pairing artwork ids with titles by index', async () => {
+  it('preserves linked artwork order and duplicates even without titles', async () => {
     const { result } = await run(
       {},
+      jsonResponder(searchEnvelope([exhibitionRecord(1, { artwork_ids: [12, 10, 12] })])),
+    );
+    expect(result.exhibitions[0]).toMatchObject({
+      artwork_count: 3,
+      artworks: [{ id: 12 }, { id: 10 }, { id: 12 }],
+    });
+  });
+
+  it('pairs by raw index only when the original arrays align', async () => {
+    const { result } = await run(
+      { include_artwork_titles: true },
+      jsonResponder(
+        searchEnvelope([
+          exhibitionRecord(1, {
+            artwork_ids: [10, null, 12, 13, -1, 0, Number.MAX_SAFE_INTEGER + 1],
+            artwork_titles: ['A', 'Wrong', 'C', null, 'D', 'E', 'F'],
+          }),
+          exhibitionRecord(2, { artwork_ids: [10, null, 12], artwork_titles: ['A', 'Wrong'] }),
+        ]),
+      ),
+    );
+    expect(result.exhibitions[0]?.artworks).toEqual([
+      { id: 10, title: 'A' },
+      { id: 12, title: 'C' },
+      { id: 13 },
+    ]);
+    expect(result.exhibitions[1]?.artworks).toEqual([{ id: 10 }, { id: 12 }]);
+  });
+
+  it.each([true, false])(
+    'isolates cached projections with titles requested first: %s',
+    async (first) => {
+      const response = searchEnvelope([
+        exhibitionRecord(1, { artwork_ids: [10], artwork_titles: ['A'] }),
+      ]);
+      const test = createTestService(scriptedFetch(jsonResponder(response)));
+      for (const include of [first, !first, first, !first]) {
+        const result = await test.service.searchExhibitions(
+          { sort: 'start_desc', when: 'any', limit: 10, page: 1, include_artwork_titles: include },
+          ctx,
+        );
+        expect(result.exhibitions[0]?.artworks).toEqual(
+          include ? [{ id: 10, title: 'A' }] : [{ id: 10 }],
+        );
+      }
+      expect(test.fetch).toHaveBeenCalledTimes(2);
+      for (const [index, include] of [first, !first].entries()) {
+        expect(
+          String(searchCallOf(test.fetch, index).body.fields).split(',').includes('artwork_titles'),
+        ).toBe(include);
+      }
+    },
+  );
+
+  it('maps a populated exhibition, pairing artwork ids with titles by index', async () => {
+    const { result } = await run(
+      { include_artwork_titles: true },
       jsonResponder(
         searchEnvelope([
           exhibitionRecord(1, {
@@ -3653,7 +3752,7 @@ describe('AicService.searchExhibitions', () => {
 
   it('gives each artwork its id alone when ids and titles differ in length', async () => {
     const { result } = await run(
-      {},
+      { include_artwork_titles: true },
       jsonResponder(
         searchEnvelope([
           exhibitionRecord(1, { artwork_ids: [10, 11, 12], artwork_titles: ['Only one'] }),
@@ -3666,7 +3765,7 @@ describe('AicService.searchExhibitions', () => {
 
   it('never pairs a blank title', async () => {
     const { result } = await run(
-      {},
+      { include_artwork_titles: true },
       jsonResponder(
         searchEnvelope([exhibitionRecord(1, { artwork_ids: [10, 11], artwork_titles: ['', 'B'] })]),
       ),
@@ -3915,7 +4014,10 @@ describe('AicService search paging', () => {
     [
       'searchExhibitions',
       (service, paging) =>
-        service.searchExhibitions({ sort: 'start_desc', when: 'any', ...paging }, ctx),
+        service.searchExhibitions(
+          { sort: 'start_desc', when: 'any', include_artwork_titles: true, ...paging },
+          ctx,
+        ),
       (paging) =>
         `{"sort":[{"aic_start_at":{"order":"desc"}}],${paging},"fields":"id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artwork_titles,artist_ids,is_featured"}`,
     ],

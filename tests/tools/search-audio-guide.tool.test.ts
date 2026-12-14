@@ -203,7 +203,7 @@ describe('artic_search_audio_guide input validation', () => {
     ['page 1001', { query: 'a', page: 1001 }, 'page'],
     ['a fractional page', { query: 'a', page: 1.5 }, 'page'],
     ['limit 0', { query: 'a', limit: 0 }, 'limit'],
-    ['limit 1001', { query: 'a', limit: 1001 }, 'limit'],
+    ['a noncanonical limit', { query: 'a', limit: '01001' }, 'limit'],
   ])('rejects %s without calling upstream', async (_name, input, field) => {
     const fetchFake = emptyResults();
     const error = errorOf(await listen(input));

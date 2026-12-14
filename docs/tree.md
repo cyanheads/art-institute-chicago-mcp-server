@@ -1,6 +1,6 @@
 # art-institute-chicago-mcp-server - Directory Structure
 
-Generated on: 2026-10-29 02:15:22
+Generated on: 2026-12-14 22:56:04
 
 ```text
 art-institute-chicago-mcp-server/
@@ -157,7 +157,8 @@ art-institute-chicago-mcp-server/
 │   │       │   ├── search-artworks.tool.ts
 │   │       │   ├── search-audio-guide.tool.ts
 │   │       │   └── search-exhibitions.tool.ts
-│   │       └── artwork-output.ts
+│   │       ├── artwork-output.ts
+│   │       └── result-limit.ts
 │   ├── services/
 │   │   └── aic/
 │   │       ├── aic-service.ts
@@ -189,6 +190,7 @@ art-institute-chicago-mcp-server/
 │   │   ├── artwork-records.test.ts
 │   │   └── response-cache.test.ts
 │   ├── smoke/
+│   │   └── usage-reporting.test.ts
 │   └── tools/
 │       ├── get-artworks.tool.test.ts
 │       ├── limits.tool.test.ts
@@ -196,7 +198,8 @@ art-institute-chicago-mcp-server/
 │       ├── search-artists.tool.test.ts
 │       ├── search-artworks.tool.test.ts
 │       ├── search-audio-guide.tool.test.ts
-│       └── search-exhibitions.tool.test.ts
+│       ├── search-exhibitions.tool.test.ts
+│       └── search-guidance.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes
@@ -219,6 +222,7 @@ art-institute-chicago-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

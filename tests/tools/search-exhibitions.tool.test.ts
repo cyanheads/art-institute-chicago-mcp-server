@@ -21,6 +21,7 @@ import {
   exhibitionToClause,
   hangingResponder,
   jsonResponder,
+  numberedSearch,
   scriptedFetch,
   searchBodyOf,
   urlOfCall,
@@ -64,7 +65,7 @@ interface ExhibitionsRun {
 type FetchFake = ReturnType<typeof scriptedFetch>;
 
 const FIELDS =
-  'id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artwork_titles,artist_ids,is_featured';
+  'id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artist_ids,is_featured';
 
 afterEach(() => {
   disposeAicService();
@@ -163,7 +164,7 @@ describe('artic_search_exhibitions request', () => {
         2,
       ),
     );
-    const result = await search({ page: 2, limit: 1 });
+    const result = await search({ page: 2, limit: 1, include_artwork_titles: true });
     const out = structuredOf<ExhibitionsRun>(result);
     expect(out.exhibitions[0]).toMatchObject({
       artist_ids: [35809],
@@ -351,6 +352,7 @@ describe('artic_search_exhibitions input validation', () => {
   it.each([
     ['a query over 200 characters', { query: 'x'.repeat(201) }, 'query'],
     ['an unknown when', { when: 'soon' }, 'when'],
+    ['a malformed title flag', { include_artwork_titles: 'sometimes' }, 'include_artwork_titles'],
     ['an unknown sort', { sort: 'popularity' }, 'sort'],
     ['a slash-separated date_from', { date_from: '2024/03/01' }, 'date_from'],
     ['a compact date_from', { date_from: '20240301' }, 'date_from'],
@@ -361,7 +363,7 @@ describe('artic_search_exhibitions input validation', () => {
     ['page 0', { page: 0 }, 'page'],
     ['page 1001', { page: 1001 }, 'page'],
     ['limit 0', { limit: 0 }, 'limit'],
-    ['limit 1001', { limit: 1001 }, 'limit'],
+    ['a noncanonical limit', { limit: '01001' }, 'limit'],
     ['a fractional page', { page: 1.5 }, 'page'],
   ])('rejects %s without calling upstream', async (_name, input, field) => {
     const fetchFake = emptyResults();
@@ -635,6 +637,49 @@ describe('artic_search_exhibitions paging and enrichment', () => {
 // --- Records ---------------------------------------------------------------------------------------------------
 
 describe('artic_search_exhibitions records', () => {
+  it('requests titles at the page cap and beyond the last match', async () => {
+    const fetchFake = installAicService(
+      scriptedFetch(
+        numberedSearch(100, (id) =>
+          exhibitionRecord(id, { artwork_ids: [id], artwork_titles: [`Work ${id}`] }),
+        ),
+      ),
+    );
+    const input = { limit: 100, include_artwork_titles: true };
+    const full = await search(input);
+    const { exhibitions } = structuredOf<ExhibitionsRun>(full);
+    expect(exhibitions).toHaveLength(100);
+    expect(exhibitions[99]?.artworks).toEqual([{ id: 100, title: 'Work 100' }]);
+    expect(textOf(full)).toContain('Work 100 (id 100)');
+    const past = await search({ ...input, page: 2 });
+    expect(structuredOf<ExhibitionsRun>(past).notice).toContain('past the last match');
+    expect(textOf(past)).toContain('No exhibition rows on this page.');
+    for (const call of [0, 1]) expect(bodyOf(fetchFake, call).fields).toContain('artwork_titles');
+  });
+
+  it('returns ordered ids alone by default even when the museum sends titles', async () => {
+    const fetchFake = serve(
+      searchEnvelope([
+        exhibitionRecord(1, {
+          artwork_ids: [23, 7],
+          artwork_titles: ['Secret A', 'Secret B'],
+          artist_ids: [9],
+        }),
+      ]),
+    );
+    const result = await search();
+    expect(bodyOf(fetchFake).fields).toBe(FIELDS);
+    const [row] = structuredOf<ExhibitionsRun>(result).exhibitions;
+    expect(row?.artworks).toEqual([{ id: 23 }, { id: 7 }]);
+    expect(row).toMatchObject({
+      title: 'Synthetic Exhibition 1',
+      artist_ids: [9],
+      artwork_count: 2,
+    });
+    expect(textOf(result)).toContain('**Artworks listed:** 2\n  - id 23\n  - id 7');
+    expect(textOf(result)).not.toContain('Secret');
+  });
+
   it('normalizes a fully populated exhibition', async () => {
     serve(
       searchEnvelope(
@@ -656,7 +701,9 @@ describe('artic_search_exhibitions records', () => {
         1,
       ),
     );
-    const [exhibition] = structuredOf<ExhibitionsRun>(await search()).exhibitions;
+    const [exhibition] = structuredOf<ExhibitionsRun>(
+      await search({ include_artwork_titles: true }),
+    ).exhibitions;
     expect(exhibition).toMatchObject({
       id: 7,
       title: 'Synthetic Exhibition 7',
@@ -728,7 +775,9 @@ describe('artic_search_exhibitions records', () => {
         1,
       ),
     );
-    const [exhibition] = structuredOf<ExhibitionsRun>(await search()).exhibitions;
+    const [exhibition] = structuredOf<ExhibitionsRun>(
+      await search({ include_artwork_titles: 'true' }),
+    ).exhibitions;
     expect(exhibition?.artworks).toEqual([
       { id: 5, title: 'A' },
       { id: 6, title: 'B' },
@@ -744,7 +793,7 @@ describe('artic_search_exhibitions records', () => {
     'gives each artwork its id alone, never a guessed title, with %s',
     async (_name, ids, titles) => {
       serve(searchEnvelope([exhibitionRecord(1, { artwork_ids: ids, artwork_titles: titles })], 1));
-      const result = await search();
+      const result = await search({ include_artwork_titles: true });
       const [exhibition] = structuredOf<ExhibitionsRun>(result).exhibitions;
       expect(exhibition?.artworks).toEqual(ids.map((id) => ({ id })));
       expect(exhibition?.artwork_count).toBe(ids.length);
@@ -757,7 +806,9 @@ describe('artic_search_exhibitions records', () => {
     serve(
       searchEnvelope([exhibitionRecord(1, { artwork_ids: [5, 6], artwork_titles: ['', 'B'] })], 1),
     );
-    const [exhibition] = structuredOf<ExhibitionsRun>(await search()).exhibitions;
+    const [exhibition] = structuredOf<ExhibitionsRun>(
+      await search({ include_artwork_titles: true }),
+    ).exhibitions;
     expect(exhibition?.artworks).toEqual([{ id: 5 }, { id: 6, title: 'B' }]);
   });
 
@@ -774,8 +825,14 @@ describe('artic_search_exhibitions records', () => {
         1,
       ),
     );
-    const [exhibition] = structuredOf<ExhibitionsRun>(await search()).exhibitions;
+    const result = await search({ include_artwork_titles: true });
+    const [exhibition] = structuredOf<ExhibitionsRun>(result).exhibitions;
     expect(exhibition?.artwork_count).toBe(2);
+    expect(exhibition?.artworks).toEqual([
+      { id: 5, title: 'A' },
+      { id: 7, title: 'E' },
+    ]);
+    expect(textOf(result)).toContain('  - A (id 5)\n  - E (id 7)');
     expect(exhibition?.artist_ids).toEqual([9]);
   });
 
@@ -896,7 +953,7 @@ describe('artic_search_exhibitions format', () => {
         25,
       ),
     );
-    const result = await search({ query: 'synthetic' });
+    const result = await search({ query: 'synthetic', include_artwork_titles: true });
     const out = structuredOf<ExhibitionsRun>(result);
     const text = textOf(result);
 
@@ -1009,7 +1066,7 @@ describe('artic_search_exhibitions format', () => {
         { license: 'License one\r\n# Fake heading\r\n\r\nLicense three' },
       ),
     );
-    const result = await search();
+    const result = await search({ include_artwork_titles: true });
     const text = textOf(result);
     const [exhibition] = structuredOf<ExhibitionsRun>(result).exhibitions;
 

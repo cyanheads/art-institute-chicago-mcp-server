@@ -24,6 +24,12 @@
       "title": "Requests per minute",
       "description": "Optional. Outbound request budget for api.artic.edu (1-600). Defaults to 50, under the published 60 per minute anonymous limit.",
       "default": ""
+    },
+    "AIC_CLAMP_LIMITS": {
+      "type": "string",
+      "title": "Clamp result limits",
+      "description": "Cap oversized limits at 100 search rows or 1,000 vocabulary values (default true). Set false to reject larger requests.",
+      "default": ""
     }
   },
   "mcpServers": {
@@ -33,7 +39,8 @@
       "env": {
         "MCP_TRANSPORT_TYPE": "stdio",
         "AIC_CONTACT": "${user_config.AIC_CONTACT}",
-        "AIC_REQUESTS_PER_MINUTE": "${user_config.AIC_REQUESTS_PER_MINUTE}"
+        "AIC_REQUESTS_PER_MINUTE": "${user_config.AIC_REQUESTS_PER_MINUTE}",
+        "AIC_CLAMP_LIMITS": "${user_config.AIC_CLAMP_LIMITS}"
       }
     }
   }

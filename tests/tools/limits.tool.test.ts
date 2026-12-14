@@ -1,5 +1,5 @@
 /**
- * @fileoverview Bounded requested limits and ordered ID continuation at the real fetch seam.
+ * @fileoverview Requested and applied limits and ordered ID continuation at the real fetch seam.
  * @module tests/tools/limits.tool.test
  */
 import { z } from '@cyanheads/mcp-ts-core';
@@ -20,7 +20,13 @@ import {
   searchBodyOf,
   urlOfCall,
 } from '../fixtures/aic-service-kit.js';
-import { errorOf, installAicService, structuredOf, textOf } from '../fixtures/aic-tool-kit.js';
+import {
+  errorOf,
+  installAicService,
+  structuredOf,
+  type ToolRun,
+  textOf,
+} from '../fixtures/aic-tool-kit.js';
 import {
   agentRecord,
   artworkRecord,
@@ -48,21 +54,48 @@ type Output = {
   exhibitions?: { id: number }[];
   stops?: { id: number; transcript?: string }[];
 };
-const run = (tool: typeof getArtworks, input: Record<string, unknown>) =>
-  runToolContract(tool, input as never);
-const surfaces = (result: Awaited<ReturnType<typeof run>>, snippet: string) => {
+type Tool = Parameters<typeof runToolContract>[0];
+// Exercise the validation boundary with raw, sometimes deliberately invalid arguments.
+const run: (tool: Tool, input: Record<string, unknown>) => Promise<ToolRun> = runToolContract;
+const surfaces = (result: ToolRun, snippet: string) => {
   expect(
     result.content.some((block) => block.type === 'text' && block.text.includes(snippet)),
   ).toBe(true);
 };
 
+/** Serves `total` numbered rows on the tool's page search; the artists tool's artwork-count lookups get none. */
+const servePaged = (
+  tool: Tool,
+  total: number,
+  row: (position: number) => Record<string, unknown>,
+) => {
+  const upstream = numberedSearch(total, row);
+  const isPage = (url: string) =>
+    tool !== searchArtists || new URL(url).pathname.endsWith('/agents/search');
+  const fetch = installAicService(
+    scriptedFetch((url, init) =>
+      isPage(url) ? upstream(url, init) : Response.json(searchEnvelope([], 0)),
+    ),
+  );
+  return { fetch, isPage };
+};
+
 describe('limits characterization', () => {
+  it('ignores the requested limit for artist ids without claiming a clamp', async () => {
+    serveEmpty();
+    const result = await run(searchArtists, { ids: [42], limit: 101 });
+    const out = structuredOf<Output>(result);
+    expect(out.cap).toBe(1);
+    expect(out.notice).not.toContain('Applied limit');
+    expect(JSON.stringify(result.content)).not.toContain('Applied limit');
+  });
+
   it('normalizes equivalent artwork identifiers and retains counts-only mode', async () => {
     const fetch = serveEmpty();
     await run(getArtworks, { ids: ['7', '007', 'https://www.artic.edu/artworks/7/slug', '', 8] });
     expect(new URL(urlOfCall(fetch)).searchParams.get('ids')).toBe('7,8');
     serveEmpty();
-    const result = await run(searchArtworks as never, { limit: 0 });
+    const result = await run(searchArtworks, { limit: 0 });
     expect(structuredOf<Output>(result).cap).toBe(0);
   });
 });
@@ -90,23 +123,6 @@ describe('following next_page to the end of the window', () => {
     ),
   );
 
-  /** Serves `total` numbered rows on the tool's page search; the artists tool's artwork-count lookups get none. */
-  const servePaged = (
-    tool: unknown,
-    total: number,
-    row: (position: number) => Record<string, unknown>,
-  ) => {
-    const upstream = numberedSearch(total, (position) => row(position));
-    const isPage = (url: string) =>
-      tool !== searchArtists || new URL(url).pathname.endsWith('/agents/search');
-    const fetch = installAicService(
-      scriptedFetch((url, init) =>
-        isPage(url) ? upstream(url, init) : Response.json(searchEnvelope([], 0)),
-      ),
-    );
-    return { fetch, isPage };
-  };
-
   it.each(CASES)(
     '%s reaches each match once: $5 at a time of $6',
     async (_name, tool, key, row, input, limit, total, crossing) => {
@@ -114,7 +130,7 @@ describe('following next_page to the end of the window', () => {
       const seen: number[] = [];
       let last: Output | undefined;
       for (let page: number | undefined = 1; page !== undefined; page = last.next_page) {
-        const result = await run(tool as never, { ...input, limit, page });
+        const result = await run(tool, { ...input, limit, page });
         last = structuredOf<Output>(result);
         const ids = last[key]!.map((record) => record.id);
         expect(last).toMatchObject({ page, cap: limit, shown: ids.length, totalCount: total });
@@ -159,7 +175,7 @@ describe('following next_page to the end of the window', () => {
     '%s explains the crossing page of $5 matches on both surfaces',
     async (_name, tool, key, row, input, total, shown, hasMore, notice) => {
       servePaged(tool, total, row);
-      const result = await run(tool as never, { ...input, limit: 30, page: 34 });
+      const result = await run(tool, { ...input, limit: 30, page: 34 });
       const out = structuredOf<Output>(result);
       expect(out).toMatchObject({
         page: 34,
@@ -188,7 +204,7 @@ describe('following next_page to the end of the window', () => {
     '%s points page 33 at limit 30 to the crossing page',
     async (_name, tool, _key, row, input) => {
       servePaged(tool, 5000, row);
-      const result = await run(tool as never, { ...input, limit: 30, page: 33 });
+      const result = await run(tool, { ...input, limit: 30, page: 33 });
       expect(structuredOf<Output>(result)).toMatchObject({
         has_more: true,
         next_page: 34,
@@ -233,7 +249,7 @@ describe('following next_page to the end of the window', () => {
         // Clamped to 100, as a page of 100 is counted.
         [11, 1000, 1001],
       ] as const) {
-        const result = await run(tool as never, { ...input, page, limit });
+        const result = await run(tool, { ...input, page, limit });
         const error = errorOf(result);
         expect(error.data.reason).toBe('page_beyond_window');
         expect(error.message).toMatch(
@@ -249,6 +265,62 @@ describe('following next_page to the end of the window', () => {
 });
 
 describe('bounded oversized reads', () => {
+  it('keeps the integer error and recovery hint for fractional limits', async () => {
+    const result = await run(searchArtworks, { limit: '-1.5' });
+    const message = 'Invalid input: expected int, received number';
+    expect(errorOf(result).data).toMatchObject({
+      issues: [
+        { code: 'invalid_type', expected: 'int', format: 'safeint', path: ['limit'], message },
+      ],
+      reason: 'invalid_arguments',
+      recovery: { hint: `limit: ${message}` },
+    });
+    expect(textOf(result)).toContain(`limit: ${message}`);
+  });
+
+  it.each([101, 1001, ' 5000 ', 1e20, '100000000000000000000', Number.MAX_VALUE])(
+    'discloses the applied page size for %j with no upper input bound',
+    async (limit) => {
+      const fetch = serveEmpty();
+      const result = await run(searchArtworks, { limit });
+      const notice = `Applied limit 100 to requested limit ${Number(limit)}`;
+      const out = structuredOf<Output>(result);
+      expect(out.notice).toContain(notice);
+      expect(out.notice).toContain('No artworks matched.');
+      surfaces(result, notice);
+      surfaces(result, 'No artworks matched.');
+      expect(searchBodyOf(urlOfCall(fetch))).toMatchObject({ limit: 100 });
+    },
+  );
+
+  it.each([
+    [1001, [], 0, 'No subject values were returned'],
+    [5000, [{ key: 'gold', doc_count: 42 }], 1, 'More values exist: narrow with contains.'],
+    [1e20, [{ key: 'gold', doc_count: 42 }], 0, ''],
+  ] as const)(
+    'preserves vocabulary guidance alongside a clamp at %j',
+    async (limit, buckets, other, guidance) => {
+      const fetch = installAicService(
+        scriptedFetch(
+          jsonResponder({ data: [], aggregations: { v: { buckets, sum_other_doc_count: other } } }),
+        ),
+      );
+      const result = await run(lookupVocabulary, { vocabulary: 'subject', limit });
+      const out = structuredOf<Output>(result);
+      expect(searchBodyOf(urlOfCall(fetch))).toMatchObject({
+        aggs: { v: { terms: { size: 1000 } } },
+      });
+      expect(out).toMatchObject({ cap: 1000, shown: buckets.length, truncated: other > 0 });
+      const notice = `Applied limit 1000 to requested limit ${limit}.`;
+      expect(out.notice).toContain(notice);
+      surfaces(result, notice);
+      if (guidance) {
+        expect(out.notice).toContain(guidance);
+        surfaces(result, guidance);
+      } else expect(out.notice).toBe(notice);
+    },
+  );
+
   it.each([
     [searchArtworks, {}],
     [searchArtists, { query: 'a' }],
@@ -257,10 +329,8 @@ describe('bounded oversized reads', () => {
     [lookupVocabulary, { vocabulary: 'material' }],
   ])('rejects invalid requested limits before upstream work for %s', async (tool, input) => {
     const fetch = serveEmpty();
-    for (const limit of [1001, -1, 1.5, 'bad', {}]) {
-      expect(errorOf(await run(tool as never, { ...input, limit })).data.reason).toBe(
-        'invalid_arguments',
-      );
+    for (const limit of [-1, 1.5, 'bad', {}, Infinity, NaN, '01', '1.0', '1e3']) {
+      expect(errorOf(await run(tool, { ...input, limit })).data.reason).toBe('invalid_arguments');
     }
     expect(fetch).not.toHaveBeenCalled();
   });
@@ -273,28 +343,10 @@ describe('bounded oversized reads', () => {
     'keeps adjacent, final, and past-end pages exact for %s',
     async (tool, cap, key, row, input) => {
       const total = cap * 2 + 1;
-      const fetch = installAicService(
-        scriptedFetch((url) => {
-          const uri = String(url);
-          if (uri.includes('/artworks/search') && tool === searchArtists)
-            return Response.json(searchEnvelope([], 0));
-          const body = searchBodyOf(uri);
-          const page = Number(body.page);
-          const limit = Number(body.limit);
-          const start = (page - 1) * limit;
-          return Response.json(
-            searchEnvelope(
-              Array.from({ length: Math.max(0, Math.min(limit, total - start)) }, (_, i) =>
-                row(start + i + 1),
-              ),
-              total,
-            ),
-          );
-        }),
-      );
+      const { fetch, isPage } = servePaged(tool, total, row);
       const seen: number[] = [];
       for (let page = 1; page <= 4; page++) {
-        const result = await run(tool as never, { ...input, limit: 1000, page });
+        const result = await run(tool, { ...input, limit: 1000, page });
         const out = structuredOf<Output>(result);
         expect(out.cap).toBe(cap);
         expect(out.page).toBe(page);
@@ -315,10 +367,7 @@ describe('bounded oversized reads', () => {
         for (const id of expectedIds) surfaces(result, `(id ${id})`);
       }
       expect(seen).toEqual(Array.from({ length: total }, (_, i) => i + 1));
-      const pageCalls = fetch.mock.calls.filter(
-        ([url]) =>
-          tool !== searchArtists || new URL(String(url)).pathname.endsWith('/agents/search'),
-      );
+      const pageCalls = fetch.mock.calls.filter(([url]) => isPage(url));
       expect(
         pageCalls.map(([url]) => {
           const { page, limit } = searchBodyOf(String(url));
@@ -337,10 +386,8 @@ describe('bounded oversized reads', () => {
     async (tool, cap, input) => {
       const last = Math.floor(1000 / cap);
       const fetch = serveEmpty();
-      expect(
-        (await run(tool as never, { ...input, limit: 1000, page: last })).isError,
-      ).toBeUndefined();
-      const result = await run(tool as never, { ...input, limit: 1000, page: last + 1 });
+      expect((await run(tool, { ...input, limit: 1000, page: last })).isError).toBeUndefined();
+      const result = await run(tool, { ...input, limit: 1000, page: last + 1 });
       expect(errorOf(result).data.reason).toBe('page_beyond_window');
       expect(errorOf(result).data.recovery?.hint).toContain('1,000');
       surfaces(result, 'Recovery:');
@@ -355,7 +402,7 @@ describe('bounded oversized reads', () => {
     const fetch = installAicService(
       scriptedFetch(jsonResponder({ ...audioHeaviest, data, pagination: { total: 1067 } })),
     );
-    const result = await run(searchAudioGuide as never, { query: 'art', limit: 1000 });
+    const result = await run(searchAudioGuide, { query: 'art', limit: 1000 });
     const out = structuredOf<Output>(result);
     expect(out).toMatchObject({ cap: 100, shown: 100, next_page: 2 });
     expect(out.notice).toContain('Applied limit 100 to requested limit 1000');
@@ -403,18 +450,15 @@ describe('bounded oversized reads', () => {
     async (tool) => {
       const fetch = serveEmpty();
       const duplicates = ['1', ...Array(999).fill('')];
+      expect(structuredOf<Output>(await run(tool, { ids: duplicates })).missing_ids).toEqual([1]);
       expect(
-        structuredOf<Output>(await run(tool as never, { ids: duplicates })).missing_ids,
-      ).toEqual([1]);
-      expect(
-        structuredOf<Output>(await run(tool as never, { ids: `1${' '.repeat(99999)}` }))
-          .missing_ids,
+        structuredOf<Output>(await run(tool, { ids: `1${' '.repeat(99999)}` })).missing_ids,
       ).toEqual([1]);
       const ids = Array.from({ length: 1000 }, (_, i) => i + 1);
       let remaining = ids;
       const attempted: number[] = [];
       while (remaining.length > 0) {
-        const result = await run(tool as never, { ids: remaining });
+        const result = await run(tool, { ids: remaining });
         const out = structuredOf<Output>(result);
         const cap = 100;
         expect(out.missing_ids).toEqual(remaining.slice(0, cap));
@@ -438,14 +482,14 @@ describe('bounded oversized reads', () => {
     [searchAudioGuide, 100, { query: 'a' }],
   ])('clamps %s for exact second-page requests and discloses the cap', async (tool, cap, input) => {
     const fetch = serveEmpty();
-    const result = await run(tool as never, { ...input, limit: 1000, page: 2 });
+    const result = await run(tool, { ...input, limit: 5000, page: 2 });
     const out = structuredOf<Output>(result);
     expect(out.cap).toBe(cap);
     expect(searchBodyOf(urlOfCall(fetch))).toMatchObject({ page: 2, limit: cap });
-    expect(out.notice).toContain(`Applied limit ${cap}`);
-    surfaces(result, `Applied limit ${cap}`);
+    expect(out.notice).toContain(`Applied limit ${cap} to requested limit 5000`);
+    surfaces(result, `Applied limit ${cap} to requested limit 5000`);
   });
-  it('serves the vocabulary input maximum unclamped, with useful guidance at its ceiling', async () => {
+  it('serves the vocabulary cap unclamped, with useful guidance at its ceiling', async () => {
     const buckets = Array.from({ length: 1000 }, (_, index) => ({
       key: `subject ${index + 1}`,
       doc_count: 2000 - index,
@@ -455,7 +499,7 @@ describe('bounded oversized reads', () => {
         jsonResponder({ data: [], aggregations: { v: { buckets, sum_other_doc_count: 1 } } }),
       ),
     );
-    const result = await run(lookupVocabulary as never, { vocabulary: 'subject', limit: 1000 });
+    const result = await run(lookupVocabulary, { vocabulary: 'subject', limit: 1000 });
     const out = structuredOf<Output & { values: unknown[] }>(result);
     expect(out).toMatchObject({ cap: 1000, shown: 1000, truncated: true });
     expect(out.values).toHaveLength(1000);
@@ -472,7 +516,7 @@ describe('bounded oversized reads', () => {
   ])('defers valid IDs when the attempted head is entirely missing', async (tool, cap) => {
     const fetch = serveEmpty();
     const ids = Array.from({ length: cap + 2 }, (_, index) => index + 1);
-    const result = await run(tool as never, { ids });
+    const result = await run(tool, { ids });
     const out = structuredOf<Output>(result);
     expect(out.missing_ids).toEqual(ids.slice(0, cap));
     expect(out.deferred_ids).toEqual(ids.slice(cap));
@@ -494,7 +538,7 @@ describe('bounded oversized reads', () => {
     'validates the entire accepted ID tail before fetch',
     async (tool) => {
       const fetch = serveEmpty();
-      const result = await run(tool as never, {
+      const result = await run(tool, {
         ids: [...Array.from({ length: 40 }, (_, i) => i + 1), 'bad'],
       });
       expect(errorOf(result).data.reason).toBe('invalid_arguments');
@@ -511,7 +555,7 @@ describe('bounded oversized reads', () => {
         '1,'.repeat(1000),
         `1${' '.repeat(100000)}`,
       ]) {
-        expect(errorOf(await run(tool as never, { ids })).data.reason).toBe('invalid_arguments');
+        expect(errorOf(await run(tool, { ids })).data.reason).toBe('invalid_arguments');
       }
       expect(fetch).not.toHaveBeenCalled();
     },
@@ -573,7 +617,7 @@ interface ScalarInput {
   field: string;
   name: string;
   required: Record<string, unknown>;
-  tool: { input: z.ZodType };
+  tool: Tool;
   value: number | boolean | undefined;
 }
 
@@ -589,7 +633,7 @@ const SCALAR_INPUTS = [
   Object.entries(inputProperties(tool)).flatMap(([field, { type, maximum }]): ScalarInput[] => {
     const row = { name: `${tool.name}.${field}`, tool, required, field };
     if (type === 'integer' || type === 'number')
-      return [{ ...row, expected: 'number', value: maximum }];
+      return [{ ...row, expected: 'number', value: field === 'limit' ? 1001 : maximum }];
     if (type === 'boolean') return [{ ...row, expected: 'boolean', value: true }];
     return [];
   }),
@@ -616,6 +660,7 @@ describe('number and boolean inputs', () => {
       'artic_search_artists.limit',
       'artic_search_exhibitions.artwork_id',
       'artic_search_exhibitions.artist_id',
+      'artic_search_exhibitions.include_artwork_titles',
       'artic_search_exhibitions.page',
       'artic_search_exhibitions.limit',
       'artic_search_audio_guide.page',
@@ -649,7 +694,6 @@ describe('number and boolean inputs', () => {
       ...described,
       type: 'integer',
       minimum: 1,
-      maximum: 1000,
       default: 25,
     });
     expect(inputProperties(getArtworks).include_related_media).toStrictEqual({
@@ -666,7 +710,7 @@ describe('number and boolean inputs', () => {
     'rejects a string that spells neither on $name with its type error, before upstream work',
     async ({ tool, required, field, expected }) => {
       const fetch = serveEmpty();
-      const result = await run(tool as never, { ...required, [field]: 'abc' });
+      const result = await run(tool, { ...required, [field]: 'abc' });
       const message = `${field}: Invalid input: expected ${expected}, received string`;
       const error = errorOf(result);
       expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
