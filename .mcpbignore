@@ -14,9 +14,11 @@
 /docs/
 /changelog/
 /coverage/
+/.vitest/
+/node_modules/.vitest-cache/
 /logs/
 /.cache/
-/node_modules/.vitest-cache/
+/.tsbuildinfo*
 /.github/
 /.vscode/
 /.claude-plugin/
