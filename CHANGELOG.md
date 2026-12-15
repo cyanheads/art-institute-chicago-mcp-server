@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-15
+
+Vocabulary lookups page up to 10,000 values with offset, artwork searches filter by linked sound recordings and count works with only alternate views as having images, queries with no searchable word are refused, and multi-line fields keep their line breaks.
+
 ## [0.4.0](changelog/0.4.x/0.4.0.md) — 2026-12-14 · ⚠️ Breaking
 
 Find artworks with no recorded acquisition year. Exhibition searches now return linked artwork IDs by default and titles on request.
