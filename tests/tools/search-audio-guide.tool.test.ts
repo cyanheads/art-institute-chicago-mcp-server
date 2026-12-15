@@ -59,7 +59,7 @@ const FIELDS = 'id,title,web_url,transcript';
 const SOURCE_CITATION =
   'Audio guide content © Art Institute of Chicago and third parties, https://www.artic.edu/terms';
 
-/** `HOSTILE_INLINE_RENDERED` for a title the service passes through the HTML-to-text step, which removes the tag. */
+/** `HOSTILE_INLINE` rendered as a title after the service's HTML-to-text step, which removes the tag and folds the CRLF to a space. */
 const HOSTILE_CONVERTED_RENDERED =
   'Bad \\[link\\](https://example.test) end # Injected heading tail';
 
@@ -262,6 +262,72 @@ describe('artic_search_audio_guide input validation', () => {
   });
 });
 
+// --- Query text ------------------------------------------------------------------------------------------
+
+describe('artic_search_audio_guide query text', () => {
+  const MATCH_ALL = 'query * matched every audio-guide stop; no text condition applied.';
+
+  it('lists every stop under query *, saying so on both surfaces', async () => {
+    const fetchFake = serve(envelopeOf(rows(2), 1092));
+    const result = await listen({ query: '*' });
+    const out = structuredOf<AudioRun>(result);
+    expect(bodyOf(fetchFake)).toMatchObject({
+      q: '*',
+      query: {
+        bool: { must: [{ simple_query_string: { query: '*', default_operator: 'and' } }] },
+      },
+    });
+    expect(out).toMatchObject({ totalCount: 1092, shown: 2, next_page: 2 });
+    expect(out.notice).toBe(`${MATCH_ALL} More matches: call again with page 2.`);
+    const rendered = result.content.map((block) => (block.type === 'text' ? block.text : ''));
+    expect(markdownText(rendered.join('\n\n'))).toContain(MATCH_ALL);
+  });
+
+  it('gives no query advice when query * matches nothing', async () => {
+    emptyResults();
+    const out = structuredOf<AudioRun>(await listen({ query: '*' }));
+    expect(out.notice).toBe(`${MATCH_ALL} No audio-guide stops matched.`);
+  });
+
+  it('leaves lone punctuation out of a query with a term, without the notice', async () => {
+    const fetchFake = emptyResults();
+    const out = structuredOf<AudioRun>(await listen({ query: 'Arts & Crafts' }));
+    expect(bodyOf(fetchFake)).toMatchObject({
+      q: 'Arts & Crafts',
+      query: { bool: { must: [{ simple_query_string: { query: 'Arts Crafts' } }] } },
+    });
+    expect(out.notice).toBe(ZERO_HIT_NOTICE);
+  });
+
+  it('refuses a query with no term before any upstream call, on both surfaces', async () => {
+    const fetchFake = emptyResults();
+    const result = await listen({ query: '-*' });
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('query_without_terms');
+    expect(error.message).toBe(
+      'query holds no word or number to search for; try an artwork title such as "Nighthawks".',
+    );
+    expect(error.data.recovery?.hint).toBe(
+      'Put a word or number in query, or send query * alone to page through the audio-guide stops.',
+    );
+    expect(markdownText(textOf(result))).toContain(
+      'query holds no word or number to search for; try an artwork title such as "Nighthawks".\nRecovery: Put a word or number in query, or send query * alone',
+    );
+    expect(fetchFake).not.toHaveBeenCalled();
+  });
+
+  it('declares query_without_terms as a caller-input notice', () => {
+    expect(
+      searchAudioGuide.errors?.find((entry) => entry.reason === 'query_without_terms'),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      severity: 'notice',
+    });
+  });
+});
+
 // --- Page-window guard ---------------------------------------------------------------------------------
 
 describe('artic_search_audio_guide window guard', () => {
@@ -395,17 +461,14 @@ describe('artic_search_audio_guide paging and enrichment', () => {
     expect(out).toMatchObject({ has_more: true, next_page: 10, cap: 100, shown: 100 });
   });
 
-  it('skips upstream rows with no integer id and counts only what it returns', async () => {
-    serve(envelopeOf([mobileSoundRecord(1), { title: 'no id' }, null, { id: 'x' }], 4));
-    const out = structuredOf<AudioRun>(await listen());
-    expect(out.stops.map((stop) => stop.id)).toEqual([1]);
-    expect(out.shown).toBe(1);
-  });
-
-  it('falls back to the row count when the envelope reports no total', async () => {
-    serve({ data: [mobileSoundRecord(1)], info: { license_text: 'x' } });
-    const out = structuredOf<AudioRun>(await listen());
-    expect(out).toMatchObject({ totalCount: 1, shown: 1, has_more: false });
+  it.each([
+    ['a row that has no integer id', envelopeOf([mobileSoundRecord(1), { title: 'no id' }], 2)],
+    ['no total', { data: [mobileSoundRecord(1)], info: { license_text: 'x' } }],
+  ])('fails a page with %s rather than skipping rows or counting them', async (_shape, body) => {
+    serve(body);
+    const result = await listen();
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(textOf(result)).toContain('not the expected JSON envelope');
   });
 
   it('keeps the source citation when the upstream license text is missing', async () => {
@@ -531,8 +594,9 @@ describe('artic_search_audio_guide upstream failures', () => {
     expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
-  it('declares the four contract reasons with their codes', () => {
+  it('declares the five contract reasons with their codes', () => {
     expect(searchAudioGuide.errors?.map((entry) => [entry.reason, entry.code])).toEqual([
+      ['query_without_terms', JsonRpcErrorCode.ValidationError],
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['rate_limited', JsonRpcErrorCode.RateLimited],
       ['request_blocked', JsonRpcErrorCode.Forbidden],

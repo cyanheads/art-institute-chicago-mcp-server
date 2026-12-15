@@ -60,13 +60,13 @@ The server serves it over MCP as `skill://art-institute-chicago-guide/SKILL.md`;
 
 ## Capability reference
 
-Searches return up to 100 rows per page and vocabulary lookup returns up to 1,000 values. Defaults are 10 rows, 2 audio stops or 25 vocabulary values. By default, a larger integer `limit` gets the same page as the cap, with a notice showing both numbers. Set `AIC_CLAMP_LIMITS=false` to advertise and enforce those maxima.
+Searches return up to 100 rows per page and vocabulary lookup returns up to 10,000 values. Defaults are 10 rows, 2 audio stops or 25 vocabulary values. By default, a larger integer `limit` gets the same page as the cap, with a notice showing both numbers. Set `AIC_CLAMP_LIMITS=false` to advertise and enforce those maxima.
 
-Keep the same requested limit when following `next_page`. A page must start within the first 1,000 matches. The page that crosses match 1,000 returns the remaining rows. At the vocabulary cap, narrow with `contains`.
+Keep the same requested limit when following `next_page`. A page must start within the first 1,000 matches. The page that crosses match 1,000 returns the remaining rows. Vocabulary lookup continues with `next_offset` instead, and its `limit` may change between pages.
 
 ### `artic_search_artworks` <sub>tool</sub>
 
-- `query` (every word must match, except common English words such as the and of, which are ignored; `"exact phrase"`, `-exclude`, and `a | b` work) plus filters `artist`, `artist_id`, `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, `gallery`, `year_from` / `year_to` (date-span overlap, negative for BCE), `acquired_from` / `acquired_to` (fiscal year of acquisition, inclusive; works with no recorded year never match), `acquisition_year` (`recorded` or `unrecorded`), `provenance` (`recorded` or `unrecorded`: whether the record carries provenance text, not whether the provenance is complete), `public_domain_only`, `on_view_only`, and `has_image`, combined with AND
+- `query` (every word must match, except common English words such as the and of and punctuation standing alone such as `&`, which are ignored; `"exact phrase"`, `-exclude`, and `a | b` work; it needs a word or number, and `*` alone matches every artwork) plus filters `artist`, `artist_id`, `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, `gallery`, `year_from` / `year_to` (date-span overlap, negative for BCE), `acquired_from` / `acquired_to` (fiscal year of acquisition, inclusive; works with no recorded year never match), `acquisition_year` (`recorded` or `unrecorded`), `provenance` (`recorded` or `unrecorded`: whether the record carries provenance text, not whether the provenance is complete), `public_domain_only`, `on_view_only`, `has_image` (a primary or an alternate image), and `has_sound` (linked sound recordings), combined with AND
 - Up to 100 rows per page (default 10), within the first 1,000 matches; rows carry `main_reference_number` and, when recorded, `acquisition_fiscal_year`. `sort` is `relevance`, `date_asc`, `date_desc`, `acquired_desc` (recent acquisitions first), or `acquired_asc`; works missing the sorted field come last, and `sort_applied` reports `popularity` when relevance had no query text
 - `facets` adds the top 15 values for any of 11 fields (the ten vocabularies and `artist`; `artist` counts every credited artist and rows carry `artist_id`); `limit: 0` returns counts only
 - To review acquisitions since 1933, search with `acquired_from: 1933`, then replace that bound with `acquisition_year: "unrecorded"` for the works whose dates are unknown. Combining `unrecorded` with either acquisition bound fails with `conflicting_acquisition_year`.
@@ -83,7 +83,7 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 ### `artic_search_artists` <sub>tool</sub>
 
-- `query` (all name words except common English stop words must match) or `ids`, not both; ids takes up to 1,000 entries (comma strings up to 100,000 characters) and the first 100 are fetched. Query mode adds `artists_only` (default `true`), `born_from` / `born_to`, and up to 100 agents per page
+- `query` (all name words except common English stop words must match; it needs a word or number, and `*` alone matches every agent) or `ids`, not both; ids takes up to 1,000 entries (comma strings up to 100,000 characters) and the first 100 are fetched. Query mode adds `artists_only` (default `true`), `born_from` / `born_to`, and up to 100 agents per page
 - Each agent carries `artwork_count`, up to three `sample_works` (the museum's highlights first), life years, and `alt_names`; ids mode reports `missing_ids` and `deferred_ids` to pass as ids in the next call
 - `ulan_id` is the Getty ULAN identifier when the museum records one; coverage is sparse, and it is distinct from the museum `id` used by other tools
 
@@ -91,7 +91,7 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 ### `artic_search_exhibitions` <sub>tool</sub>
 
-- `query`, `when` (`current`, `upcoming`, `past`, or the default `any`), `date_from` / `date_to` (`YYYY-MM-DD`, matched by run overlap), and exact `artwork_id` / `artist_id` filters, combined with AND; up to 100 per page within the first 1,000 matches. `query` ignores common English words such as the and of
+- `query`, `when` (`current`, `upcoming`, `past`, or the default `any`), `date_from` / `date_to` (`YYYY-MM-DD`, matched by run overlap), and exact `artwork_id` / `artist_id` filters, combined with AND; up to 100 per page within the first 1,000 matches. `query` ignores common English words such as the and of and punctuation standing alone such as `&`, needs a word or number, and treats `*` alone as every exhibition
 - Relationship filters cover recorded museum links; absent links do not prove an artwork or artist never appeared in a show
 - `sort` is `relevance`, `start_desc`, or `start_asc`, defaulting to relevance with a query and `start_desc` without; `status` is the museum's label and doesn't say whether a show is open (`when` does)
 - A missing date is unrecorded, not a run that did not happen: a show with no closing date is past when marked `Closed`, else current from its opening, and a date window reads it as running on its opening date alone (`Closed`) or on from it; a show with only a closing date ran on that date alone, and one with no dates matches no window
@@ -101,14 +101,14 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 ### `artic_search_audio_guide` <sub>tool</sub>
 
-- `query` is required and matches stop titles and transcripts (every word except common English words such as the and of, which are ignored); up to 100 whole stops per page (default 2)
+- `query` is required and matches stop titles and transcripts (every word except common English words such as the and of and punctuation standing alone such as `&`, which are ignored; it needs a word or number, and `*` alone matches every stop); up to 100 whole stops per page (default 2)
 - Each stop has `title`, `audio_url` (MP3), and `transcript` but no artwork id; every response carries `license_text` and `source_citation` (content is for noncommercial educational and personal use)
 
 ---
 
 ### `artic_lookup_vocabulary` <sub>tool</sub>
 
-- `vocabulary` is one of `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, or `gallery`; optional `contains` substring (ignoring case and accents, so `applique` finds `appliqué (technique)`), `public_domain_only`, and up to 1,000 values (default 25)
+- `vocabulary` is one of `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, or `gallery`; optional `contains` substring (ignoring case and accents, so `applique` finds `appliqué (technique)`), `public_domain_only`, and up to 10,000 values per call (default 25), continued with `offset` and `next_offset`
 - Values come back most common first with `artwork_count`, in the exact form the `artic_search_artworks` filter of the same name accepts; `filter_param` names that filter
 
 ---
@@ -127,7 +127,7 @@ Art Institute-specific:
 
 - Keyless access to the Art Institute of Chicago public API (`api.artic.edu/api/v1`); IIIF image URLs are built from each record (843 px for every image, 1686 px and a IIIF manifest for public-domain works), never fetched
 - One shared request pacer under the API's published limit of 60 requests a minute, retries for transient failures inside a 20-second deadline, and an in-process response cache (records 6 hours, searches 15 minutes, vocabularies 24 hours)
-- Text search requires every word to match, except common English words such as the and of, which are ignored, so totals are real and a miss reads as zero hits; results keep the museum's relevance order
+- Text search requires every word to match, except common English words such as the and of and punctuation standing alone such as `&`, which are ignored, so totals are real and a miss reads as zero hits; results keep the museum's relevance order
 - Placeholder years in the museum's data (outside −8000 to 2100) are left out of output, year filters, and date sorts; `date_display` stays the authority. Date and acquisition sorts keep works with no value for the sorted field and list them last
 
 Agent-friendly output:
@@ -200,7 +200,7 @@ No API key or account is needed. The Art Institute API asks clients to identify 
 |:---|:---|:---|
 | `AIC_CONTACT` | Email or URL the museum can reach, sent in the `AIC-User-Agent` header. Printable ASCII only; the server refuses to start otherwise. Set your own for any deployment. | `https://github.com/cyanheads/art-institute-chicago-mcp-server` |
 | `AIC_REQUESTS_PER_MINUTE` | Outbound requests per minute to `api.artic.edu`, 1–600. Stays under the API's published limit of 60; raise it only if the museum grants a higher one. | `50` |
-| `AIC_CLAMP_LIMITS` | Cap oversized integer limits with a notice. Set `false` to reject requests above 100 search rows or 1,000 vocabulary values. | `true` |
+| `AIC_CLAMP_LIMITS` | Cap oversized integer limits with a notice. Set `false` to reject requests above 100 search rows or 10,000 vocabulary values. | `true` |
 | `MCP_TRANSPORT_TYPE` | Transport: `stdio` or `http`. | `stdio` |
 | `MCP_HTTP_PORT` | HTTP server port. | `3010` |
 | `MCP_SESSION_MODE` | HTTP session mode: `stateless`, `stateful`, or `auto`. Overrides the server's declared posture. | `stateless` |

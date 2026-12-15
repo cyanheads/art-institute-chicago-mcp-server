@@ -30,6 +30,7 @@ import {
   errorOf,
   HOSTILE_INLINE,
   HOSTILE_INLINE_RENDERED,
+  HOSTILE_INLINE_TEXT,
   hasNoUnsafeCharacters,
   installAicService,
   structuredOf,
@@ -45,7 +46,7 @@ import {
   IMAGE_ID,
   searchEnvelope,
 } from '../fixtures/aic-upstream.js';
-import { markdownHtml, markdownText } from '../fixtures/markdown.js';
+import { bulletItem, markdownBlocks, markdownHtml, markdownText } from '../fixtures/markdown.js';
 
 interface ExhibitionsRun {
   cap: number;
@@ -424,6 +425,77 @@ describe('artic_search_exhibitions input validation', () => {
   });
 });
 
+// --- Query text ----------------------------------------------------------------------------------
+
+describe('artic_search_exhibitions query text', () => {
+  const MATCH_ALL = 'query * matched every exhibition; only the other filters applied.';
+
+  it('sends query * as no text condition, newest first, and says so on both surfaces', async () => {
+    const withoutQuery = serve(searchEnvelope(rows(10), 40));
+    await search({ artist_id: 35809 });
+    const fetchFake = serve(searchEnvelope(rows(10), 40));
+    const result = await search({ query: '*', artist_id: 35809 });
+    const out = structuredOf<ExhibitionsRun>(result);
+    expect(fetchFake.mock.calls[0]?.[0]).toEqual(withoutQuery.mock.calls[0]?.[0]);
+    expect(JSON.stringify(fetchFake.mock.calls[0])).not.toContain('simple_query_string');
+    expect(filtersOf(fetchFake)).toEqual([{ term: { artist_ids: 35809 } }]);
+    expect(out).toMatchObject({
+      totalCount: 40,
+      shown: 10,
+      next_page: 2,
+      sort_applied: 'start_desc',
+    });
+    expect(out.notice).toBe(`${MATCH_ALL} More matches: call again with page 2.`);
+    const rendered = result.content.map((block) => (block.type === 'text' ? block.text : ''));
+    expect(markdownText(rendered.join('\n\n'))).toContain(MATCH_ALL);
+  });
+
+  it('gives no query advice when query * matches nothing under the filters', async () => {
+    emptyResults();
+    const out = structuredOf<ExhibitionsRun>(await search({ query: '*', when: 'upcoming' }));
+    expect(out.notice).toBe(
+      `${MATCH_ALL} No exhibitions matched. Set when to "any" to include all dates.`,
+    );
+  });
+
+  it('leaves lone punctuation out of a query with a term, without the notice', async () => {
+    const fetchFake = emptyResults();
+    const out = structuredOf<ExhibitionsRun>(await search({ query: 'Arts & Crafts' }));
+    expect(mustOf(fetchFake)).toEqual([
+      { simple_query_string: { query: 'Arts Crafts', default_operator: 'and' } },
+    ]);
+    expect(out.notice).toBe('No exhibitions matched. All words must match; try fewer words.');
+  });
+
+  it('refuses a query with no term before any upstream call, on both surfaces', async () => {
+    const fetchFake = emptyResults();
+    const result = await search({ query: '-*', when: 'past' });
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('query_without_terms');
+    expect(error.message).toBe(
+      'query holds no word or number to search for; try words such as "impressionism".',
+    );
+    expect(error.data.recovery?.hint).toBe(
+      'Put a word or number in query, or omit query to list exhibitions by when, date_from, date_to, artwork_id, or artist_id alone.',
+    );
+    expect(markdownText(textOf(result))).toContain(
+      'query holds no word or number to search for; try words such as "impressionism".\nRecovery: Put a word or number in query, or omit query',
+    );
+    expect(fetchFake).not.toHaveBeenCalled();
+  });
+
+  it('declares query_without_terms as a caller-input notice', () => {
+    expect(
+      searchExhibitions.errors?.find((entry) => entry.reason === 'query_without_terms'),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      severity: 'notice',
+    });
+  });
+});
+
 // --- Date-range guard -----------------------------------------------------------------------------
 
 describe('artic_search_exhibitions date-range guard', () => {
@@ -620,17 +692,14 @@ describe('artic_search_exhibitions paging and enrichment', () => {
     expect(out).not.toHaveProperty('next_page');
   });
 
-  it('skips upstream rows with no integer id and counts only what it returns', async () => {
-    serve(searchEnvelope([exhibitionRecord(1), { title: 'no id' }, null, { id: 'x' }], 4));
-    const out = structuredOf<ExhibitionsRun>(await search());
-    expect(out.exhibitions.map((exhibition) => exhibition.id)).toEqual([1]);
-    expect(out.shown).toBe(1);
-  });
-
-  it('falls back to the row count when the envelope reports no total', async () => {
-    serve({ data: [exhibitionRecord(1)], info: { license_text: 'x' } });
-    const out = structuredOf<ExhibitionsRun>(await search());
-    expect(out).toMatchObject({ totalCount: 1, shown: 1, has_more: false });
+  it.each([
+    ['a row that has no integer id', searchEnvelope([exhibitionRecord(1), { title: 'no id' }], 2)],
+    ['no total', { data: [exhibitionRecord(1)], info: { license_text: 'x' } }],
+  ])('fails a page with %s rather than skipping rows or counting them', async (_shape, body) => {
+    serve(body);
+    const result = await search();
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(textOf(result)).toContain('not the expected JSON envelope');
   });
 });
 
@@ -919,8 +988,9 @@ describe('artic_search_exhibitions upstream failures', () => {
     expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
-  it('declares the five contract reasons with their codes', () => {
+  it('declares the six contract reasons with their codes', () => {
     expect(searchExhibitions.errors?.map((entry) => [entry.reason, entry.code])).toEqual([
+      ['query_without_terms', JsonRpcErrorCode.ValidationError],
       ['invalid_date_range', JsonRpcErrorCode.ValidationError],
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['rate_limited', JsonRpcErrorCode.RateLimited],
@@ -1082,6 +1152,20 @@ describe('artic_search_exhibitions format', () => {
     expect(text.split('\n').filter((line) => line.startsWith('# '))).toEqual([
       '# Exhibitions (1 on this page)',
     ]);
+    const blocks = markdownBlocks(text);
+    expect(blocks.filter((block) => block.type === 'heading').map((block) => block.text)).toEqual([
+      'Exhibitions (1 on this page)',
+      'Show # Injected title <x> [y] (id 1)',
+      'Summary',
+      'License',
+    ]);
+    expect(blocks).toContainEqual(
+      bulletItem(`Dates: opens ${HOSTILE_INLINE_TEXT} · closes ${HOSTILE_INLINE_TEXT}`),
+    );
+    expect(blocks).toContainEqual(
+      bulletItem(`Status: ${HOSTILE_INLINE_TEXT} · Gallery: ${HOSTILE_INLINE_TEXT}`),
+    );
+    expect(blocks).toContainEqual(bulletItem('Work # Injected work [z] (id 5)', 2));
     const summary = text.slice(text.indexOf('### Summary')).split('\n').slice(1, 5);
     expect(summary).toEqual(['> Line one', '> \\# Fake heading', '>', '> Line three']);
     const licenseLines = text.slice(text.indexOf('## License')).split('\n').slice(1);

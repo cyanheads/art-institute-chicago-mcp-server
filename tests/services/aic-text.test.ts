@@ -14,6 +14,7 @@ import {
   blankAsUnset,
   booleanInput,
   buildImage,
+  classifyQuery,
   containsPattern,
   definedOnly,
   FALLBACK_IIIF_URL,
@@ -28,6 +29,7 @@ import {
   iiifImageUrl,
   iiifInfoUrl,
   inlineSafe,
+  inlineText,
   integerList,
   listInput,
   manifestUrl,
@@ -50,7 +52,14 @@ import {
   windowNotices,
   withoutStopWords,
 } from '@/services/aic/aic-text.js';
-import { markdownHtml, markdownText } from '../fixtures/markdown.js';
+import { asLines, MULTI_LINE_VALUES } from '../fixtures/aic-tool-kit.js';
+import {
+  bulletItem,
+  type MarkdownBlock,
+  markdownBlocks,
+  markdownHtml,
+  markdownText,
+} from '../fixtures/markdown.js';
 
 const IIIF = 'https://www.artic.edu/iiif/2';
 
@@ -82,25 +91,37 @@ const cpuMs = (work: () => void) => {
  * The cap applies to that fixed total at every size before the next runs, so a
  * quadratic scan fails at the first size it overruns, within seconds; a per-call
  * cap would let it run the whole span first. The full-span ratio stays under 256
- * (linear is 64, quadratic 4,096).
+ * (linear is 64, quadratic 4,096). The 5k baseline is timed again beside the
+ * largest size and the least of two pairings counts, since a baseline timed once
+ * can run on a faster core than the large size and fail linear work.
  */
 const expectLinearTime = (make: (size: number) => string, convert: (text: string) => unknown) => {
   const smallest = 5000;
   const largest = smallest * 64;
-  const times: number[] = [];
-  for (let size = smallest; size <= largest; size *= 2) {
-    const text = make(size);
+  const perCallMs = (size: number, text: string) => {
     const runs = largest / size;
-    convert(text);
     const sample = () =>
       cpuMs(() => {
         for (let run = 0; run < runs; run++) convert(text);
       });
     const ms = Math.min(...Array.from({ length: 5 }, sample));
     expect(ms, `${runs} × ${size} characters`).toBeLessThan(500);
-    times.push(ms / runs);
+    return ms / runs;
+  };
+  const base = make(smallest);
+  convert(base);
+  perCallMs(smallest, base);
+  for (let size = smallest * 2; size < largest; size *= 2) {
+    const text = make(size);
+    convert(text);
+    perCallMs(size, text);
   }
-  expect((times.at(-1) ?? 0) / (times[0] ?? 1)).toBeLessThan(256);
+  const text = make(largest);
+  convert(text);
+  const growth = Math.min(
+    ...Array.from({ length: 2 }, () => perCallMs(largest, text) / perCallMs(smallest, base)),
+  );
+  expect(growth).toBeLessThan(256);
 };
 
 /** A stored style title, precomposed (NFC) as every stored vocabulary value is, and decomposed (NFD). */
@@ -1118,21 +1139,128 @@ describe('inlineSafe', () => {
     ['NEL', chars(0x85)],
     ['LINE SEPARATOR', chars(0x2028)],
     ['PARAGRAPH SEPARATOR', chars(0x2029)],
-  ])('flattens %s to a single space', (_name, brk) => {
+  ])('reads %s as a line break its list item keeps', (_name, brk) => {
     const out = inlineSafe(`Title${brk}continued`);
-    expect(out).toBe('Title continued');
-    expect(out).not.toMatch(/[\r\n]/);
+    expect(out).toBe('Title\\\ncontinued');
+    expect(markdownBlocks(`- **Medium:** ${out}`)).toEqual([
+      bulletItem('Medium: Title\ncontinued'),
+    ]);
   });
 
-  it('keeps a lone CRLF as one space, not two', () => {
-    expect(inlineSafe('a\r\nb')).toBe('a b');
-    expect(inlineSafe('a\n\nb')).toBe('a  b');
+  it('reads CRLF as one line break, and keeps an empty line between two', () => {
+    expect(inlineSafe('a\r\nb')).toBe('a\\\nb');
+    expect(inlineSafe('a\n\nb')).toBe('a\\\n\\\nb');
+    expect(inlineSafe('a\r\n\r\nb')).toBe('a\\\n\\\nb');
+    expect(markdownBlocks(`- ${inlineSafe('a\r\n\r\nb')}`)).toEqual([bulletItem('a\n\nb')]);
   });
 
-  it('cannot be used to start a new markdown block after a flattened break', () => {
-    const out = inlineSafe('Safe title\r\n# Injected heading\r\n- item');
-    expect(out).not.toMatch(/[\r\n]/);
-    expect(out.startsWith('Safe title')).toBe(true);
+  it('keeps continuation lines that look like block markers as text inside the list item', () => {
+    const value = [
+      'Safe title',
+      '# Injected heading',
+      '###### Six',
+      '#',
+      '- item',
+      '-',
+      '+ plus',
+      '* star',
+      '1. ordered',
+      '1) ordered',
+      '1.',
+      '> quote',
+      '```',
+      '~~~ js',
+      '<div>html</div>',
+      '<!-- note -->',
+      '---',
+      '***',
+      '___',
+      '===',
+      '| a | b |',
+      ':-:',
+      '    indented code',
+      '\tTabbed',
+      '[ref]: https://x.test',
+      'text #',
+    ].join('\r\n');
+    const lines = asLines(value);
+    expect(markdownBlocks(`- **Dimensions:** ${inlineSafe(value)}\n- **Next:** x`)).toEqual([
+      bulletItem(`Dimensions: ${lines}`),
+      bulletItem('Next: x'),
+    ]);
+    expect(
+      markdownBlocks(
+        `- **Sample works:**\n  - Study, ${inlineSafe(value)} (id 7)\n  - Next (id 8)`,
+      ),
+    ).toEqual([
+      bulletItem('Sample works:'),
+      bulletItem(`Study, ${lines} (id 7)`, 2),
+      bulletItem('Next (id 8)', 2),
+    ]);
+  });
+
+  /** Every list-item shape a `format()` gives an `inlineSafe` value, with the blocks its lines read back as. */
+  const SLOTS: [string, (value: string) => string, (lines: string) => MarkdownBlock[]][] = [
+    [
+      'after a bold label, before authored text',
+      (value) => `- **Artist:** ${value} · artist_id 1`,
+      (lines) => [bulletItem(`Artist: ${lines} · artist_id 1`)],
+    ],
+    [
+      'last in a bold-label run',
+      (value) => `- **Public domain:** yes · **Gallery:** ${value}`,
+      (lines) => [bulletItem(`Public domain: yes · Gallery: ${lines}`)],
+    ],
+    [
+      'joined with another value',
+      (value) => `- **Subjects:** ${value}; ${value}`,
+      (lines) => [bulletItem(`Subjects: ${lines}; ${lines}`)],
+    ],
+    [
+      'in a nested list item',
+      (value) => `- **Sample works:**\n  - Study, ${value} (id 7)\n  - Next (id 8)`,
+      (lines) => [
+        bulletItem('Sample works:'),
+        bulletItem(`Study, ${lines} (id 7)`, 2),
+        bulletItem('Next (id 8)', 2),
+      ],
+    ],
+    [
+      'as a bare list item',
+      (value) => `- ${value} (2 artworks)`,
+      (lines) => [bulletItem(`${lines} (2 artworks)`)],
+    ],
+  ];
+
+  const VALUES: [string, string][] = [
+    ...Object.entries(MULTI_LINE_VALUES),
+    ['a value ending in a break', 'Line one\n'],
+    ['a value starting with a break', '\nLine two'],
+    ['edge spaces on every line', '  lead  \r\n  trail  '],
+  ];
+
+  describe.each(SLOTS)('%s', (_slot, render, blocks) => {
+    it.each(VALUES)('reads every line of %s back inside its item', (_field, value) => {
+      const source = `${render(inlineSafe(value))}\n- **Next:** x\n\n**After:** y`;
+      expect(markdownBlocks(source)).toEqual([
+        ...blocks(asLines(value)),
+        bulletItem('Next: x'),
+        { containers: [], type: 'paragraph', text: 'After: y' },
+      ]);
+    });
+  });
+
+  it.each([
+    ['edge spaces', '  lead and trail  '],
+    ['entity-shaped text', '&amp; &copy; &#38;'],
+    ['two spaces before a CRLF', 'a  \r\nb'],
+  ])('reads %s back on one line in a heading and line by line in a list item', (_name, value) => {
+    const source = `## ${inlineSafe(inlineText(value))} (id 1)\n- **Medium:** ${inlineSafe(value)}\n- **Next:** x`;
+    expect(markdownBlocks(source)).toEqual([
+      { containers: [], type: 'heading', text: `${value.replace('\r\n', ' ')} (id 1)` },
+      bulletItem(`Medium: ${asLines(value)}`),
+      bulletItem('Next: x'),
+    ]);
   });
 
   it('backslash-escapes brackets and angle brackets', () => {
@@ -1189,6 +1317,60 @@ describe('inlineSafe', () => {
       expect(inlineSafe(`a${chars(codePoint)}b`)).toBe(`a${chars(codePoint)}b`);
     },
   );
+
+  /**
+   * Linear time from 5k to 320k characters, doubling. Every measurement
+   * encodes the same 320k total characters, so a 5k call is timed over a batch,
+   * and keeps the least of three samples. The 5k baseline is timed again beside
+   * each larger size, and the full-span growth is the least over two such pairs,
+   * so a core switch between a baseline and a size cannot read as growth. The
+   * CPU cap applies at each size before the next runs.
+   */
+  describe('time on upstream-sized text', () => {
+    const TOTAL = 320_000;
+    const repeatTo = (unit: string, size: number) => unit.repeat(Math.ceil(size / unit.length));
+    /** Thread CPU of one call on `text`: the least of three batches of `TOTAL / text.length` calls. */
+    const perCallMs = (text: string) => {
+      const runs = Math.max(1, Math.round(TOTAL / text.length));
+      const batch = () =>
+        cpuMs(() => {
+          for (let run = 0; run < runs; run++) inlineSafe(text);
+        });
+      return Math.min(batch(), batch(), batch()) / runs;
+    };
+
+    it.each([
+      ['one long line ending in a break', (n: number) => `${repeatTo('§1 x', n)}\ny`],
+      ['breaks throughout', (n: number) => repeatTo('  \r\n', n)],
+      ['block markers at every line start', (n: number) => repeatTo('# x\n- \n1. \n> q\n', n)],
+      ['unclosed openers on every line', (n: number) => repeatTo('<a[&#1\\\n', n)],
+      [
+        'Unicode breaks and controls throughout',
+        (n: number) => repeatTo(`a\u0085\u0007b${chars(0x2028)}`, n),
+      ],
+      ['a trailing space run before a break', (n: number) => `x${' '.repeat(n)}\ny`],
+      ['a long digit run', (n: number) => '9'.repeat(n)],
+    ])('encodes %s in linear time', cpuTest, (_name, make) => {
+      const base = make(5000);
+      inlineSafe(base);
+      let growth = Number.POSITIVE_INFINITY;
+      for (let size = 10_000; size <= TOTAL; size *= 2) {
+        const text = make(size);
+        inlineSafe(text);
+        growth = Number.POSITIVE_INFINITY;
+        for (let round = size === TOTAL ? 2 : 1; round > 0; round--) {
+          const baseMs = perCallMs(base);
+          const sizeMs = perCallMs(text);
+          expect(sizeMs * (TOTAL / text.length), `${TOTAL} characters in ${size}`).toBeLessThan(
+            500,
+          );
+          growth = Math.min(growth, sizeMs / baseMs);
+        }
+      }
+      // 64 for linear work over the 5k → 320k span, 4,096 for quadratic.
+      expect(growth).toBeLessThan(256);
+    });
+  });
 });
 
 describe('quoteBlock', () => {
@@ -1668,6 +1850,65 @@ describe('withoutStopWords', () => {
   );
 
   it.each([
+    'monet - haystacks',
+    'Dove + cloud',
+    'monet | manet',
+    '( monet | manet ) chicago',
+    'mone*',
+    '-monet',
+    '"Currier & Ives"',
+    'monet "&"',
+    'Picasso ©',
+    'Picasso ®',
+    'Picasso ½',
+    // The index keeps `★` as a token: 0.4.0 found the one work whose text holds it.
+    'Guston ★',
+    'Tiffany Co.',
+    'monet ~2',
+  ])('sends %j byte for byte: syntax, phrases, and punctuation inside a word stay', (query) => {
+    expect(withoutStopWords(query)).toBe(query);
+  });
+
+  it.each(['*', '&', '-*', '* *', '""', '& | *', '... ?', `${chars(0x301)}`])(
+    'sends %j as typed when it holds no letter, number, or symbol',
+    (query) => {
+      expect(withoutStopWords(query)).toBe(query);
+    },
+  );
+
+  it.each([
+    ['Currier & Ives', 'Currier Ives'],
+    ['Arts & Crafts', 'Arts Crafts'],
+    ['Tiffany & Co.', 'Tiffany Co.'],
+    ['Chicago / Illinois', 'Chicago Illinois'],
+    ['Sargent — portrait', 'Sargent portrait'],
+    ['35 × 43', '35 43'],
+    ['van gogh *', 'van gogh'],
+    ['monet -*', 'monet'],
+    ['monet *~', 'monet'],
+    ['monet | *', 'monet |'],
+    ['monet -&', 'monet'],
+    ['monet ( & )', 'monet ( )'],
+    ['& monet', 'monet'],
+    ['monet & &', 'monet'],
+    ['& & monet ...', 'monet'],
+    ['北斎 &', '北斎'],
+    [`Picasso ${chars(0x301)}`, 'Picasso'],
+    ['Currier\t&\nIves', 'Currier\tIves'],
+  ])('leaves the lone punctuation and symbols out of %j', (query, expected) => {
+    expect(withoutStopWords(query)).toBe(expected);
+  });
+
+  it.each([
+    ['the &', 'the'],
+    ['the & monet', 'monet'],
+    ['Currier & the Ives', 'Currier Ives'],
+    ['"the old guitarist" & of', '"the old guitarist"'],
+  ])('leaves punctuation, then stop words, out of %j', (query, expected) => {
+    expect(withoutStopWords(query)).toBe(expected);
+  });
+
+  it.each([
     ['repeated stop words', (n: number) => 'the '.repeat(Math.ceil(n / 4))],
     [
       'one long word ending in punctuation',
@@ -1683,6 +1924,87 @@ describe('withoutStopWords', () => {
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
     ['breaks throughout', (n: number) => '  \r\n'.repeat(Math.ceil(n / 4))],
   ])('runs in linear time on %s', cpuTest, (_name, make) => {
+    expectLinearTime(make, withoutStopWords);
+  });
+});
+
+describe('classifyQuery', () => {
+  it.each(['*', ' * ', '\t*\n'])('reads %j as matching every record', (query) => {
+    expect(classifyQuery(query)).toBe('match_all');
+  });
+
+  it.each([
+    '-*',
+    '*~',
+    '* *',
+    '**',
+    '"*"',
+    '---',
+    '|',
+    '()',
+    '+ | -',
+    '&',
+    '* &',
+    '...',
+    '?',
+    '/',
+    '—',
+    '×',
+    '""',
+    '"&"',
+    chars(0x301),
+    '',
+  ])('reads %j as holding no term', (query) => {
+    expect(classifyQuery(query)).toBe('no_terms');
+  });
+
+  it.each([
+    '©',
+    '®',
+    '™',
+    '★',
+    '☆',
+    '♪',
+    '°',
+    '№',
+    '🎨',
+    '½',
+    '①',
+    'Ⅻ',
+    '北斎',
+    'the',
+    'the &',
+    'the | a',
+    'mone*',
+    '-monet',
+    'monet | *',
+    '~2',
+    '"Currier & Ives"',
+    '"a"',
+    `cafe${chars(0x301)}`,
+    `the${chars(0xa0)}monet`,
+  ])('reads %j as holding a term', (query) => {
+    expect(classifyQuery(query)).toBe('terms');
+  });
+
+  it.each(['-*', '*~', '* *', '&', '""', '& | *', '...'])(
+    'leaves %j, a query withoutStopWords sends as typed, without a term',
+    (query) => {
+      expect(withoutStopWords(query)).toBe(query);
+      expect(classifyQuery(query)).toBe('no_terms');
+    },
+  );
+
+  it.each([
+    ['a long run of noise ending in a letter', (n: number) => `${'&'.repeat(n)}x`],
+    ['noise words between terms', (n: number) => 'a & '.repeat(Math.ceil(n / 4))],
+    ['syntax words only', (n: number) => '| '.repeat(Math.ceil(n / 2))],
+    ['combining marks only', (n: number) => chars(0x301).repeat(n)],
+    ['many noise phrases', (n: number) => '"&" '.repeat(Math.ceil(n / 4))],
+    ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
+    ['breaks throughout', (n: number) => '  \r\n'.repeat(Math.ceil(n / 4))],
+  ])('runs in linear time on %s', cpuTest, (_name, make) => {
+    expectLinearTime(make, classifyQuery);
     expectLinearTime(make, withoutStopWords);
   });
 });

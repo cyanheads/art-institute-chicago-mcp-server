@@ -11,6 +11,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 import {
   blankAsUnset,
   booleanInput,
+  classifyQuery,
   galleryInput,
   inlineSafe,
   listInput,
@@ -32,7 +33,7 @@ import { clampNotice, limitInput } from '../result-limit.js';
 /** Every vocabulary filter, in field table order, then artist; each value facet passes back as its filter. */
 const FACETS = [...VOCABULARY_FILTERS, 'artist'] as const;
 
-const SCOPE_FLAGS = ['public_domain_only', 'on_view_only', 'has_image'] as const;
+const SCOPE_FLAGS = ['public_domain_only', 'on_view_only', 'has_image', 'has_sound'] as const;
 
 /** The museum's founding year; the earliest recorded acquisition fiscal year is 1890. */
 const ACQUIRED_MIN = 1879;
@@ -55,12 +56,14 @@ const facetValues = (filter: string, scope = '') =>
 
 const OVERLAPPING = ' A work can carry several values, so counts overlap.';
 
+const MATCH_ALL_NOTICE = 'query * matched every artwork; only the other filters applied.';
+
 const SearchInput = z.object({
   query: blankAsUnset(z.string().trim().max(200).optional()).describe(
-    'Text matched against titles, artists, descriptions, provenance, and other catalog fields; every word must match, except common English words such as the and of, which are ignored. Supports "exact phrase", -exclude, and a | b.',
+    'Text matched against titles, artists, descriptions, provenance, and other catalog fields; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. Supports "exact phrase", -exclude, and a | b. Needs a word or number; * alone matches every artwork.',
   ),
   artist: blankAsUnset(z.string().trim().max(120).optional()).describe(
-    'Artist or culture name matched against every credited artist (all words must match).',
+    'Artist or culture name matched against every credited artist. The museum ignores common English stop words such as the and of. All remaining words must match.',
   ),
   artist_id: numberInput(z.number().int().positive().optional()).describe(
     'Agent id from artic_search_artists or an artist facet row; matches preferred and other credits.',
@@ -102,10 +105,10 @@ const SearchInput = z.object({
     'Latest year; a work matches when its date span overlaps year_from to year_to. Negative for BCE.',
   ),
   acquired_from: numberInput(z.number().int().min(ACQUIRED_MIN).max(YEAR_MAX).optional()).describe(
-    'Earliest fiscal year in which the museum acquired the work (acquisition_fiscal_year), inclusive. Works with no recorded acquisition year never match, so this filter alone never gives a complete provenance-review set.',
+    'Earliest fiscal year in which the museum acquired the work (acquisition_fiscal_year), inclusive. Works with no recorded acquisition year never match, so this filter alone never gives a complete provenance-review set; list them with acquisition_year "unrecorded" and no acquired_from or acquired_to.',
   ),
   acquired_to: numberInput(z.number().int().min(ACQUIRED_MIN).max(YEAR_MAX).optional()).describe(
-    'Latest fiscal year in which the museum acquired the work (acquisition_fiscal_year), inclusive. Works with no recorded acquisition year never match.',
+    'Latest fiscal year in which the museum acquired the work (acquisition_fiscal_year), inclusive. Works with no recorded acquisition year never match; list them with acquisition_year "unrecorded" and no acquired_from or acquired_to.',
   ),
   acquisition_year: blankAsUnset(z.enum(['recorded', 'unrecorded']).optional()).describe(
     'Filter by whether the museum records an acquisition fiscal year. Use recorded for works with a year or unrecorded for works without one. Omit acquired_from and acquired_to with unrecorded.',
@@ -119,7 +122,12 @@ const SearchInput = z.object({
   on_view_only: booleanInput(z.boolean().default(false)).describe(
     'Only works on view at the museum now.',
   ),
-  has_image: booleanInput(z.boolean().default(false)).describe('Only works with an image.'),
+  has_image: booleanInput(z.boolean().default(false)).describe(
+    'Only works with an image, primary or alternate. A row carries image only for a primary image; artic_get_artworks returns alternate views as alt_images.',
+  ),
+  has_sound: booleanInput(z.boolean().default(false)).describe(
+    'Only works the museum links to sound recordings, such as gallery audio, lectures, and podcasts; a recording can concern a related work. artic_get_artworks lists them in related_media.',
+  ),
   facets: blankAsUnset(
     listInput(z.array(z.enum(FACETS)).max(FACETS.length).optional(), FACETS.length),
   ).describe(
@@ -142,8 +150,12 @@ const SearchInput = z.object({
 
 type SearchInputValues = z.infer<typeof SearchInput>;
 
-/** Zero-hit guidance: one fragment per filter in play, each routing to a call. */
-function zeroHitFragments(input: SearchInputValues): string[] {
+/**
+ * Zero-hit guidance: one fragment per filter in play, each routing to a call.
+ * `textSearched` is false for query `*`, which matches every artwork, so
+ * rewording it cannot help.
+ */
+function zeroHitFragments(input: SearchInputValues, textSearched: boolean): string[] {
   const fragments = ['No artworks matched.'];
   const vocabularies = VOCABULARY_FILTERS.filter((name) => input[name] !== undefined);
   if (vocabularies.length > 0) {
@@ -159,7 +171,7 @@ function zeroHitFragments(input: SearchInputValues): string[] {
       'Confirm the id with artic_search_artists (ids mode); an agent with no artworks matches nothing.',
     );
   }
-  if (input.query) {
+  if (input.query && textSearched) {
     fragments.push(
       input.query.split(/\s+/).length >= 3
         ? 'All words must match; try fewer words or quote an exact phrase.'
@@ -184,7 +196,7 @@ function zeroHitFragments(input: SearchInputValues): string[] {
 export const searchArtworks = tool('artic_search_artworks', {
   title: 'Search artworks',
   description:
-    'Search the Art Institute of Chicago collection by text and structured filters, ranked by relevance or sorted by date or acquisition year. Text matches all words across titles, artists, descriptions, provenance, and other catalog fields; common English words such as the and of are ignored. Filters combine with AND. Results reach the first 1,000 matches; narrow with filters for more. Set limit to 0 with facets to get only counts. Use artic_lookup_vocabulary for filter values and artic_get_artworks for full records.',
+    'Search the Art Institute of Chicago collection by text and structured filters, ranked by relevance or sorted by date or acquisition year. Text matches all words across titles, artists, descriptions, provenance, and other catalog fields; common English words such as the and of, and punctuation standing alone, are ignored. Filters combine with AND. Results reach the first 1,000 matches; narrow with filters for more. Set limit to 0 with facets to get only counts. Use artic_lookup_vocabulary for filter values and artic_get_artworks for full records.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: SearchInput,
   output: z.object({
@@ -250,10 +262,19 @@ export const searchArtworks = tool('artic_search_artworks', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched, more pages exist, the page was shortened at match 1,000, or the reachable window is exhausted.',
+        'Guidance when nothing matched, more pages exist, the page was shortened at match 1,000, the reachable window is exhausted, or has_image returned rows with no primary image.',
       ),
   },
   errors: [
+    {
+      reason: 'query_without_terms',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'query holds only punctuation, currency or math signs, or search operators, with no letter, number, or symbol such as © or ★, and is not exactly *.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Put a word or number in query, or omit query to list artworks by the other filters alone.',
+    },
     {
       reason: 'page_beyond_window',
       code: JsonRpcErrorCode.ValidationError,
@@ -316,6 +337,13 @@ export const searchArtworks = tool('artic_search_artworks', {
     ctx.enrich.total(0);
     ctx.enrich({ truncated: false, shown: 0, cap: input.limit });
 
+    const queryKind = input.query === undefined ? undefined : classifyQuery(input.query);
+    if (queryKind === 'no_terms') {
+      throw ctx.fail(
+        'query_without_terms',
+        'query holds no word or number to search for; try words such as "water lilies".',
+      );
+    }
     const { firstMatch, position } = pageWindow(input.page, input.limit);
     if (position === 'beyond') {
       throw ctx.fail(
@@ -352,15 +380,20 @@ export const searchArtworks = tool('artic_search_artworks', {
       );
     }
 
-    const result = await getAicService().searchArtworks(input, ctx);
+    // `*` matches every artwork, so it searches like an omitted query: no text condition, popularity order.
+    const result = await getAicService().searchArtworks(
+      queryKind === 'match_all' ? { ...input, query: undefined } : input,
+      ctx,
+    );
     const paging = pageInfo(result.total, input.page, input.limit);
     const shown = result.artworks.length;
     ctx.enrich.total(result.total);
     ctx.enrich({ shown });
 
     const fragments = clampNotice(ctx, searchArtworks.name, requestedLimit, input.limit);
+    if (queryKind === 'match_all') fragments.push(MATCH_ALL_NOTICE);
     if (result.total === 0) {
-      fragments.push(...zeroHitFragments(input));
+      fragments.push(...zeroHitFragments(input, queryKind === 'terms'));
     } else if (input.limit === 0) {
       fragments.push(
         `Counts only (limit 0); set limit between 1 and ${PAGE_MAX} to list the matching artworks.`,
@@ -374,11 +407,16 @@ export const searchArtworks = tool('artic_search_artworks', {
     } else {
       fragments.push(...windowNotices(result.total, input.page, input.limit));
     }
+    // has_image also matches works whose only images are alternates; rows carry the primary image alone.
+    const noPrimaryImage = input.has_image ? result.artworks.filter((row) => !row.image) : [];
+    if (noPrimaryImage.length > 0) {
+      fragments.push(
+        `No primary image for id ${noPrimaryImage.map((row) => row.id).join(', ')}; artic_get_artworks returns a work's alternate views as alt_images.`,
+      );
+    }
     if (hasAcquisitionRange) {
       fragments.push(
-        input.acquisition_year === 'recorded'
-          ? 'Works with no recorded acquisition fiscal year are excluded. Drop acquired_from/acquired_to and acquisition_year to include them.'
-          : 'Works with no recorded acquisition fiscal year are excluded; drop acquired_from/acquired_to to include them.',
+        'Works with no recorded acquisition fiscal year are excluded; list them with acquisition_year "unrecorded" and no acquired_from or acquired_to.',
       );
     } else if (result.total === 0 && input.acquisition_year) {
       fragments.push(

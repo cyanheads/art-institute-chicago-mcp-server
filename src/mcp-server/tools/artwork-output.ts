@@ -7,14 +7,14 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { markdownImage } from '@cyanheads/mcp-ts-core/utils';
-import { inlineSafe, printableUrl } from '@/services/aic/aic-text.js';
+import { inlineSafe, inlineText, printableUrl } from '@/services/aic/aic-text.js';
 
 const ArtworkImageSchema = z
   .object({
     url: z
       .string()
       .describe(
-        'IIIF image 843 px wide, the museum display size; available for every image, public domain or not.',
+        'IIIF image 843 px wide, the museum display size; present for every image, public domain or not.',
       ),
     url_large: z
       .string()
@@ -45,7 +45,7 @@ export const artworkSummaryShape = {
     .number()
     .optional()
     .describe(
-      'The fiscal year in which the museum acquired the work, which can differ by one from the year in main_reference_number; absent when unrecorded.',
+      'The fiscal year in which the museum acquired the work; the year that starts main_reference_number cannot establish it. Absent when unrecorded.',
     ),
   artist_display: z
     .string()
@@ -85,16 +85,19 @@ export const artworkSummaryShape = {
     .describe('Gallery where the work is on view, such as Gallery 240.'),
   web_url: z.string().describe('Public page for the artwork on artic.edu.'),
   image: ArtworkImageSchema.optional().describe(
-    'Primary image with constructed IIIF URLs and its reuse status; absent when the work has no image.',
+    'Primary image with constructed IIIF URLs and its reuse status; absent when the work has no primary image, even if it has alternate views (alt_images in artic_get_artworks).',
   ),
 };
 
 type ArtworkImage = z.infer<typeof ArtworkImageSchema>;
 type ArtworkSummary = z.infer<z.ZodObject<typeof artworkSummaryShape>>;
 
-/** An upstream title for a heading; a placeholder when the museum lists none. */
+/**
+ * An upstream title on one line, for a heading or a list item; a placeholder
+ * when the museum lists none.
+ */
 export function titleText(title: string): string {
-  return title === '' ? '(untitled)' : inlineSafe(title);
+  return title === '' ? '(untitled)' : inlineSafe(inlineText(title));
 }
 
 export function yesNo(value: boolean): string {

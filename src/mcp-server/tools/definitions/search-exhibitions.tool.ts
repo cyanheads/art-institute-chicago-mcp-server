@@ -12,6 +12,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 import {
   blankAsUnset,
   booleanInput,
+  classifyQuery,
   inlineSafe,
   numberInput,
   PAGE_MAX,
@@ -26,6 +27,8 @@ import { clampNotice, limitInput } from '../result-limit.js';
 
 const WHEN = ['any', 'current', 'upcoming', 'past'] as const;
 const SORTS = ['relevance', 'start_desc', 'start_asc'] as const;
+
+const MATCH_ALL_NOTICE = 'query * matched every exhibition; only the other filters applied.';
 
 const ExhibitionSchema = z
   .object({
@@ -136,7 +139,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
       'Exact museum agent id, from artic_search_artists or an artwork artist_id; matches recorded exhibition relationships. Combined with every other condition using AND.',
     ),
     query: blankAsUnset(z.string().trim().max(200).optional()).describe(
-      'Text matched against exhibition titles, descriptions, and other fields; every word must match, except common English words such as the and of, which are ignored.',
+      'Text matched against exhibition titles, descriptions, and other fields; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. Needs a word or number; * alone matches every exhibition.',
     ),
     when: blankAsUnset(z.enum(WHEN).default('any')).describe(
       'current: open today; upcoming: opens after today; past: closed before today; any: no date condition. A show with no recorded closing date is past when marked Closed, else current from its opening.',
@@ -190,6 +193,15 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
   },
   errors: [
     {
+      reason: 'query_without_terms',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'query holds only punctuation, currency or math signs, or search operators, with no letter, number, or symbol such as © or ★, and is not exactly *.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Put a word or number in query, or omit query to list exhibitions by when, date_from, date_to, artwork_id, or artist_id alone.',
+    },
+    {
       reason: 'invalid_date_range',
       code: JsonRpcErrorCode.ValidationError,
       when: 'date_from is later than date_to.',
@@ -242,6 +254,13 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
     ctx.enrich.total(0);
     ctx.enrich({ truncated: false, shown: 0, cap: input.limit });
 
+    const queryKind = input.query === undefined ? undefined : classifyQuery(input.query);
+    if (queryKind === 'no_terms') {
+      throw ctx.fail(
+        'query_without_terms',
+        'query holds no word or number to search for; try words such as "impressionism".',
+      );
+    }
     const { firstMatch, position } = pageWindow(input.page, input.limit);
     if (position === 'beyond') {
       throw ctx.fail(
@@ -257,16 +276,18 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
       );
     }
 
+    // `*` matches every exhibition, so it searches like an omitted query: no text condition, newest first.
+    const textQuery = queryKind === 'match_all' ? undefined : input.query;
     const result = await getAicService().searchExhibitions(
       {
         artwork_id: input.artwork_id,
         artist_id: input.artist_id,
-        query: input.query,
+        query: textQuery,
         when: input.when,
         date_from: input.date_from,
         date_to: input.date_to,
         include_artwork_titles: input.include_artwork_titles,
-        sort: input.sort ?? (input.query ? 'relevance' : 'start_desc'),
+        sort: input.sort ?? (textQuery ? 'relevance' : 'start_desc'),
         page: input.page,
         limit: input.limit,
       },
@@ -278,6 +299,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
     ctx.enrich({ shown });
 
     const fragments = clampNotice(ctx, searchExhibitions.name, requestedLimit, input.limit);
+    if (queryKind === 'match_all') fragments.push(MATCH_ALL_NOTICE);
     if (result.total === 0) {
       fragments.push('No exhibitions matched.');
       const relationships: string[] = [];
@@ -290,7 +312,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
       }
       if (input.when !== 'any') fragments.push('Set when to "any" to include all dates.');
       if (input.date_from || input.date_to) fragments.push('Widen date_from/date_to.');
-      if (input.query) fragments.push('All words must match; try fewer words.');
+      if (queryKind === 'terms') fragments.push('All words must match; try fewer words.');
     } else if (shown === 0) {
       fragments.push(
         `Page ${input.page} is past the last match (${result.total} total); request a lower page.`,

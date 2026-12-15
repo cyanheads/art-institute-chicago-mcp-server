@@ -16,6 +16,7 @@ import { disposeAicService } from '@/services/aic/aic-service.js';
 import { VOCABULARY_FILTERS, WINDOW_NOTICE } from '@/services/aic/aic-text.js';
 import {
   behindFirewall,
+  emptyResponder,
   hangingResponder,
   jsonResponder,
   numberedSearch,
@@ -30,6 +31,7 @@ import {
   fieldOf,
   HOSTILE_INLINE,
   HOSTILE_INLINE_RENDERED,
+  HOSTILE_INLINE_TEXT,
   hasNoUnsafeCharacters,
   installAicService,
   recoveryFor,
@@ -39,6 +41,7 @@ import {
   UPSTREAM_FAILURES,
 } from '../fixtures/aic-tool-kit.js';
 import {
+  ALT_IMAGE_ID,
   API_INVALID_LIMIT_BODY,
   API_INVALID_RESULTS_BODY,
   ARTWORK_LICENSE,
@@ -52,7 +55,7 @@ import {
   searchEnvelope,
   sparseArtworkRecord,
 } from '../fixtures/aic-upstream.js';
-import { markdownHtml, markdownText } from '../fixtures/markdown.js';
+import { bulletItem, markdownBlocks, markdownHtml, markdownText } from '../fixtures/markdown.js';
 
 interface SearchRun {
   artworks: Record<string, unknown>[];
@@ -79,9 +82,15 @@ const PAGE_BOUND_RECOVERY =
 const YEAR_RANGE_RECOVERY =
   'Set year_from at or below year_to and acquired_from at or below acquired_to; use negative years for BCE, for example year_from -500.';
 const ACQUIRED_EXCLUSION =
-  'Works with no recorded acquisition fiscal year are excluded; drop acquired_from/acquired_to to include them.';
+  'Works with no recorded acquisition fiscal year are excluded; list them with acquisition_year "unrecorded" and no acquired_from or acquired_to.';
 const SHORTENED_84_OF_12 =
   'Page 84 starts at match 997 and holds only the rows that remain inside the first 1,000 matches, so it is shorter than the limit of 12.';
+
+/** has_image: a primary image, an alternate image, or both. */
+const HAS_IMAGE_CLAUSE = {
+  bool: { should: [{ exists: { field: 'image_id' } }, { exists: { field: 'alt_image_ids' } }] },
+};
+const HAS_SOUND_CLAUSE = { exists: { field: 'sound_ids' } };
 
 /**
  * A stored style title, precomposed (NFC) as every stored vocabulary value is,
@@ -104,7 +113,7 @@ function serve(body: unknown): FetchFake {
   return installAicService(scriptedFetch(jsonResponder(body)));
 }
 
-const emptyResults = () => serve(searchEnvelope([], 0));
+const emptyResults = () => installAicService(scriptedFetch(emptyResponder));
 
 const bodyOf = (fetchFake: FetchFake, call = 0) => searchBodyOf(urlOfCall(fetchFake, call));
 
@@ -173,7 +182,7 @@ describe('artic_search_artworks request', () => {
       expect(body.query).toEqual({
         bool: {
           must: [{ simple_query_string: { query: 'water', default_operator: 'and' } }],
-          filter: [{ exists: { field: 'image_id' } }],
+          filter: [HAS_IMAGE_CLAUSE],
           must_not: [
             { range: { date_start: { lt: -8000 } } },
             { range: { date_start: { gt: 2100 } } },
@@ -670,6 +679,34 @@ describe('artic_search_artworks request', () => {
     ]);
   });
 
+  it.each([
+    ['stop words alone', 'The', 'The'],
+    ['two stop words alone', 'of the', 'of the'],
+    ['a quoted name', '"the Monet"', '"the Monet"'],
+  ])('sends an artist of %s as typed', async (_name, artist, sent) => {
+    const fetchFake = emptyResults();
+    await search({ artist });
+    expect(filtersOf(fetchFake)).toEqual([
+      { match: { artist_titles: { query: sent, operator: 'and' } } },
+    ]);
+  });
+
+  // The museum's analyzer ignores only a trailing stop word in artist_titles: `the Monet` matched
+  // nothing while `Monet the` matched Monet's 46 works, so the name goes without its stop words.
+  it.each([
+    ['a leading stop word', 'the Monet', 'Monet'],
+    ['a stop word inside the name', 'Claude the Monet', 'Claude Monet'],
+    ['a credited stop word', 'Master of Palanquinos', 'Master Palanquinos'],
+    ['a trailing stop word', 'Monet the', 'Monet'],
+    ['punctuation standing alone', 'Currier & Ives', 'Currier Ives'],
+  ])('leaves %s out of the artist match', async (_name, artist, sent) => {
+    const fetchFake = emptyResults();
+    await search({ artist });
+    expect(filtersOf(fetchFake)).toEqual([
+      { match: { artist_titles: { query: sent, operator: 'and' } } },
+    ]);
+  });
+
   it('adds overlap ranges plus the placeholder-year bounds for a year span', async () => {
     const fetchFake = emptyResults();
     await search({ year_from: -500, year_to: 1500 });
@@ -698,13 +735,52 @@ describe('artic_search_artworks request', () => {
 
   it('adds one clause per scope flag', async () => {
     const fetchFake = emptyResults();
-    await search({ public_domain_only: true, on_view_only: true, has_image: true });
+    await search({
+      public_domain_only: true,
+      on_view_only: true,
+      has_image: true,
+      has_sound: true,
+    });
     expect(filtersOf(fetchFake)).toEqual([
       { term: { is_public_domain: true } },
       { term: { is_on_view: true } },
-      { exists: { field: 'image_id' } },
+      HAS_IMAGE_CLAUSE,
+      HAS_SOUND_CLAUSE,
     ]);
   });
+
+  it.each([
+    ['has_image', HAS_IMAGE_CLAUSE],
+    ['has_sound', HAS_SOUND_CLAUSE],
+  ] as const)(
+    'applies %s in the filter beside facets and paging, read from "true" and "false" strings',
+    async (flag, clause) => {
+      const bodyFor = async (value?: unknown) => {
+        const fetchFake = emptyResults();
+        await search({
+          ...(value === undefined ? {} : { [flag]: value }),
+          facets: 'gallery',
+          page: 2,
+          limit: 1,
+        });
+        return bodyOf(fetchFake);
+      };
+      const set = await bodyFor(' true ');
+      // One request body: the clause scopes the hits, the page, and the aggregation alike.
+      expect(set).toEqual({
+        page: 2,
+        limit: 1,
+        fields: FIELDS,
+        query: { bool: { filter: [clause] } },
+        aggs: { gallery: { terms: { field: 'gallery_title.keyword', size: 15 } } },
+      });
+      expect(await bodyFor(true)).toEqual(set);
+      // False, blank, or omitted: no condition, and the same request as without the flag.
+      const omitted = await bodyFor();
+      expect(omitted).not.toHaveProperty('query');
+      for (const unset of ['false', false, '', '  ']) expect(await bodyFor(unset)).toEqual(omitted);
+    },
+  );
 
   it.each([
     ['an array', ['department', 'style']],
@@ -750,9 +826,7 @@ describe('artic_search_artworks request', () => {
   );
 
   it('accepts all eleven facets in one call and omits aggs when none are requested', async () => {
-    const fetchFake = installAicService(
-      scriptedFetch(jsonResponder(searchEnvelope([], 0)), jsonResponder(searchEnvelope([], 0))),
-    );
+    const fetchFake = installAicService(scriptedFetch(emptyResponder));
     const all = await search({
       facets:
         'department,artwork_type,style,subject,classification,material,technique,theme,place_of_origin,gallery,artist',
@@ -810,10 +884,7 @@ describe('artic_search_artworks acquisition_year', () => {
       { acquisition_year: 'unrecorded' },
       'Drop acquisition_year "unrecorded" to include works with a recorded acquisition year.',
     ],
-    [
-      { acquisition_year: 'recorded', acquired_to: 1945 },
-      'Works with no recorded acquisition fiscal year are excluded. Drop acquired_from/acquired_to and acquisition_year to include them.',
-    ],
+    [{ acquisition_year: 'recorded', acquired_to: 1945 }, ACQUIRED_EXCLUSION],
   ] as const)('gives actionable zero-hit guidance for %j', async (input, hint) => {
     emptyResults();
     const result = await search({ ...input, limit: 0 });
@@ -824,7 +895,9 @@ describe('artic_search_artworks acquisition_year', () => {
   it('counts matches with recorded years inside a range and reports how to include missing years', async () => {
     const fetchFake = serve(
       searchEnvelope([], 2, {
-        aggregations: { department: { buckets: [{ key: 'Textiles', doc_count: 2 }] } },
+        aggregations: {
+          department: { buckets: [{ key: 'Textiles', doc_count: 2 }], sum_other_doc_count: 0 },
+        },
       }),
     );
     const result = await search({
@@ -838,10 +911,23 @@ describe('artic_search_artworks acquisition_year', () => {
       totalCount: 2,
       shown: 0,
       facets: { department: [{ value: 'Textiles', count: 2 }] },
-      notice: expect.stringContaining('Drop acquired_from/acquired_to and acquisition_year'),
+      notice: expect.stringContaining(ACQUIRED_EXCLUSION),
     });
     expect(contentText(result)).toContain('Textiles (2)');
-    expect(contentText(result)).toContain('Drop acquired_from/acquired_to and acquisition_year');
+    expect(contentText(result)).toContain(ACQUIRED_EXCLUSION);
+    expect(structuredOf<SearchRun>(result).notice).not.toMatch(/drop acquired_from/i);
+  });
+
+  it('describes artist stop words and the unrecorded-year route on the acquired bounds', () => {
+    const shape = searchArtworks.input.shape;
+    expect(shape.artist.description).toContain(
+      'The museum ignores common English stop words such as the and of. All remaining words must match.',
+    );
+    for (const bound of [shape.acquired_from, shape.acquired_to]) {
+      expect(bound.description).toContain(
+        'list them with acquisition_year "unrecorded" and no acquired_from or acquired_to',
+      );
+    }
   });
 
   it('keeps the exclusion at the page cap and past the last match', async () => {
@@ -920,6 +1006,7 @@ describe('artic_search_artworks validation', () => {
     ['a fractional acquired_from', { acquired_from: 1933.5 }, 'acquired_from'],
     ['a zero-padded acquired_to string', { acquired_to: '01945' }, 'acquired_to'],
     ['an upper-case has_image string', { has_image: 'TRUE' }, 'has_image'],
+    ['a has_sound string that is not true or false', { has_sound: 'yes' }, 'has_sound'],
     ['a 201-character query', { query: 'x'.repeat(201) }, 'query'],
     ['a 121-character artist', { artist: 'x'.repeat(121) }, 'artist'],
     ['a 121-character department', { department: 'x'.repeat(121) }, 'department'],
@@ -1000,7 +1087,7 @@ describe('artic_search_artworks validation', () => {
             properties: {
               acquisition_fiscal_year: {
                 description: expect.stringMatching(
-                  /fiscal year in which the museum acquired the work.*can differ.*absent when unrecorded/,
+                  /fiscal year in which the museum acquired the work.*main_reference_number cannot establish it. Absent when unrecorded/,
                 ),
               },
             },
@@ -1012,6 +1099,93 @@ describe('artic_search_artworks validation', () => {
       properties: {
         artworks: { items: { required: expect.arrayContaining(['acquisition_fiscal_year']) } },
       },
+    });
+  });
+});
+
+describe('artic_search_artworks query text', () => {
+  const MATCH_ALL = 'query * matched every artwork; only the other filters applied.';
+  const PAINTING = {
+    term: { 'artwork_type_title.keyword': { value: 'Painting', case_insensitive: true } },
+  };
+
+  it('reads a blank query as unset', async () => {
+    const fetchFake = emptyResults();
+    const out = structuredOf<SearchRun>(await search({ query: '   ' }));
+    expect(bodyOf(fetchFake)).toEqual({ page: 1, limit: 10, fields: FIELDS });
+    expect(out).toMatchObject({ sort_applied: 'popularity', notice: 'No artworks matched.' });
+  });
+
+  it('sends query * as no text condition, in popularity order like an omitted query', async () => {
+    const withoutQuery = serve(searchEnvelope(rows(10), 4008));
+    await search({ artwork_type: 'Painting' });
+    const fetchFake = serve(searchEnvelope(rows(10), 4008));
+    const out = structuredOf<SearchRun>(await search({ query: '*', artwork_type: 'Painting' }));
+    expect(bodyOf(fetchFake)).toEqual(bodyOf(withoutQuery));
+    expect(bodyOf(fetchFake)).not.toHaveProperty('q');
+    expect(bodyOf(fetchFake)).toMatchObject({ query: { bool: { filter: [PAINTING] } } });
+    expect(out).toMatchObject({
+      totalCount: 4008,
+      shown: 10,
+      next_page: 2,
+      sort_applied: 'popularity',
+    });
+  });
+
+  it('says on both surfaces that query * matched every artwork', async () => {
+    serve(searchEnvelope(rows(10), 4008));
+    const result = await search({ query: '*', artwork_type: 'Painting' });
+    expect(structuredOf<SearchRun>(result).notice).toBe(
+      `${MATCH_ALL} More matches: call again with page 2.`,
+    );
+    expect(markdownText(contentText(result))).toContain(MATCH_ALL);
+  });
+
+  it('gives no query advice when query * matches nothing under the filters', async () => {
+    emptyResults();
+    const result = await search({ query: '*', artwork_type: 'Nope' });
+    expect(structuredOf<SearchRun>(result).notice).toBe(
+      `${MATCH_ALL} No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "artwork_type") — values match exactly, ignoring case.`,
+    );
+  });
+
+  it('keeps a query with a term beside * as a text search, without the notice', async () => {
+    const fetchFake = emptyResults();
+    const out = structuredOf<SearchRun>(await search({ query: 'monet | *' }));
+    expect(bodyOf(fetchFake)).toMatchObject({
+      q: 'monet | *',
+      query: { bool: { must: [{ simple_query_string: { query: 'monet |' } }] } },
+    });
+    expect(out).toMatchObject({ sort_applied: 'relevance', totalCount: 0 });
+    expect(out.notice).toContain('No artworks matched.');
+    expect(out.notice).not.toContain(MATCH_ALL);
+  });
+
+  it('refuses a query with no term before any upstream call, on both surfaces', async () => {
+    const fetchFake = emptyResults();
+    const result = await search({ query: '-*', artwork_type: 'Painting' });
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('query_without_terms');
+    expect(error.message).toBe(
+      'query holds no word or number to search for; try words such as "water lilies".',
+    );
+    expect(error.data.recovery?.hint).toBe(
+      'Put a word or number in query, or omit query to list artworks by the other filters alone.',
+    );
+    expect(markdownText(textOf(result))).toContain(
+      'query holds no word or number to search for; try words such as "water lilies".\nRecovery: Put a word or number in query, or omit query',
+    );
+    expect(fetchFake).not.toHaveBeenCalled();
+  });
+
+  it('declares query_without_terms as a caller-input notice', () => {
+    expect(
+      searchArtworks.errors?.find((entry) => entry.reason === 'query_without_terms'),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      severity: 'notice',
     });
   });
 });
@@ -1126,10 +1300,11 @@ describe('artic_search_artworks paging', () => {
     });
   });
 
-  it('falls back to the row count when the envelope reports no total', async () => {
-    serve({ data: [], info: { license_text: 'x' } });
-    const out = structuredOf<SearchRun>(await search());
-    expect(out).toMatchObject({ totalCount: 0, shown: 0 });
+  it('fails a page whose envelope reports no total rather than counting its rows', async () => {
+    serve({ data: [artworkRecord(1)], info: { license_text: 'x' } });
+    const result = await search();
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(textOf(result)).toContain('not the expected JSON envelope');
   });
 
   it('returns the under-cap page with the total, no next page, and no notice', async () => {
@@ -1288,7 +1463,13 @@ describe('artic_search_artworks paging', () => {
   });
 
   it('returns counts only for limit 0, reporting that rows exist', async () => {
-    serve(searchEnvelope([], 7));
+    serve(
+      searchEnvelope([], 7, {
+        aggregations: {
+          department: { buckets: [{ key: 'Textiles', doc_count: 7 }], sum_other_doc_count: 0 },
+        },
+      }),
+    );
     const out = structuredOf<SearchRun>(await search({ limit: 0, facets: ['department'] }));
     expect(out).toMatchObject({
       artworks: [],
@@ -1316,11 +1497,11 @@ describe('artic_search_artworks paging', () => {
     expect(bodyOf(fetchFake)).toMatchObject({ page: 1000, limit: 0 });
   });
 
-  it('skips upstream rows with no integer id and counts only what it returns', async () => {
-    serve(searchEnvelope([artworkRecord(1), { title: 'no id' }, null, { id: 'x' }], 4));
-    const out = structuredOf<SearchRun>(await search());
-    expect(out.artworks.map((artwork) => artwork.id)).toEqual([1]);
-    expect(out.shown).toBe(1);
+  it('fails a page with a row that has no integer id rather than skipping the row', async () => {
+    serve(searchEnvelope([artworkRecord(1), { title: 'no id' }], 2));
+    const result = await search();
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(textOf(result)).toContain('not the expected JSON envelope');
   });
 });
 
@@ -1388,6 +1569,28 @@ describe('artic_search_artworks zero-hit guidance', () => {
     expect(
       await zeroHit({ has_image: true, on_view_only: true, public_domain_only: true }),
     ).toContain('Drop public_domain_only / on_view_only / has_image to widen the set.');
+    expect(await zeroHit({ has_sound: true })).toBe(
+      'No artworks matched. Drop has_sound to widen the set.',
+    );
+    expect(
+      await zeroHit({
+        has_sound: true,
+        has_image: true,
+        on_view_only: true,
+        public_domain_only: true,
+      }),
+    ).toContain('Drop public_domain_only / on_view_only / has_image / has_sound to widen the set.');
+    expect(await zeroHit({ has_sound: false, has_image: 'false' })).toBe('No artworks matched.');
+  });
+
+  it('names has_sound as a condition to drop on both surfaces', async () => {
+    emptyResults();
+    const result = await search({ has_sound: true, on_view_only: true, artwork_type: 'Painting' });
+    const { notice } = structuredOf<SearchRun>(result);
+    expect(notice).toBe(
+      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "artwork_type") — values match exactly, ignoring case. Drop on_view_only / has_sound to widen the set.',
+    );
+    expect(contentText(result)).toContain(`> ${notice}`);
   });
 
   it.each([{ year_from: 1500 }, { year_to: 1500 }])(
@@ -1455,6 +1658,56 @@ describe('artic_search_artworks zero-hit guidance', () => {
     serve(searchEnvelope(rows(2), 2));
     const out = structuredOf<SearchRun>(await search({ department: 'D', has_image: true }));
     expect(out).not.toHaveProperty('notice');
+  });
+
+  describe('has_image rows with no primary image', () => {
+    const NO_PRIMARY = (ids: string) =>
+      `No primary image for id ${ids}; artic_get_artworks returns a work's alternate views as alt_images.`;
+    /** A work whose only image is an alternate; search never reads alt_image_ids, so the row has no image. */
+    const altOnly = (id: number) =>
+      artworkRecord(id, { image_id: null, thumbnail: null, alt_image_ids: [ALT_IMAGE_ID] });
+
+    it('names them and alt_images on both surfaces, and never fills image from an alternate', async () => {
+      serve(searchEnvelope([altOnly(70207)], 1));
+      const result = await search({ query: '1950.671', public_domain_only: true, has_image: true });
+      const out = structuredOf<SearchRun>(result);
+      expect(out.notice).toBe(NO_PRIMARY('70207'));
+      expect(contentText(result)).toContain(`> ${NO_PRIMARY('70207')}`);
+      expect(out.artworks[0]).not.toHaveProperty('image');
+      expect(textOf(result)).not.toContain('**Image (');
+    });
+
+    it('lists only the rows without one, in row order, after the paging guidance', async () => {
+      serve(searchEnvelope([altOnly(9), artworkRecord(2), altOnly(4)], 30));
+      const result = await search({ has_image: true, limit: 3 });
+      const out = structuredOf<SearchRun>(result);
+      expect(out.notice).toBe(`More matches: call again with page 2. ${NO_PRIMARY('9, 4')}`);
+      expect(out.truncated).toBe(true);
+      expect(contentText(result)).toContain(NO_PRIMARY('9, 4'));
+      expect(out.artworks.map((row) => 'image' in row)).toEqual([false, true, false]);
+    });
+
+    it.each([
+      ['has_image omitted', {}],
+      ['has_image false', { has_image: false }],
+      ['has_image "false"', { has_image: 'false' }],
+    ])('adds nothing with %s', async (_name, input) => {
+      serve(searchEnvelope([altOnly(70207), sparseArtworkRecord(5)], 2));
+      const result = await search(input);
+      expect(structuredOf<SearchRun>(result)).not.toHaveProperty('notice');
+      expect(contentText(result)).not.toContain('No primary image');
+    });
+
+    it('adds nothing when every row carries a primary image, or no row is listed', async () => {
+      serve(searchEnvelope(rows(2), 2));
+      expect(structuredOf<SearchRun>(await search({ has_image: true }))).not.toHaveProperty(
+        'notice',
+      );
+      serve(searchEnvelope([], 573));
+      expect(structuredOf<SearchRun>(await search({ has_image: true, limit: 0 })).notice).toBe(
+        'Counts only (limit 0); set limit between 1 and 100 to list the matching artworks.',
+      );
+    });
   });
 
   it('says acquired filters exclude unrecorded works, on both surfaces, whenever one is set', async () => {
@@ -1571,7 +1824,7 @@ describe('artic_search_artworks rows', () => {
     expect(unrecorded).not.toHaveProperty('acquisition_fiscal_year');
     const text = textOf(result);
     expect(text).toContain(
-      '## Nighthawks (id 111628)\n- **Artist:** Test Artist French, 1840-1900 · artist_id 900\n- **Date:** 1890 · start 1890 · end 1890\n- **Reference number:** 1942.51 · **Acquisition fiscal year:** 1942\n',
+      '## Nighthawks (id 111628)\n- **Artist:** Test Artist\\\nFrench, 1840-1900 · artist_id 900\n- **Date:** 1890 · start 1890 · end 1890\n- **Reference number:** 1942.51 · **Acquisition fiscal year:** 1942\n',
     );
     expect(text).toContain('- **Reference number:** 1992.89 · **Acquisition fiscal year:** 1992\n');
     expect(text).toContain('- **Reference number:** 1964.336\n');
@@ -1636,7 +1889,7 @@ describe('artic_search_artworks facets', () => {
           doc_count: 3,
           label: { hits: { hits: [{ _source: { artist_title: null } }] } },
         },
-        { key: 902, doc_count: 1 },
+        { key: 902, doc_count: 1, label: { hits: { hits: [] } } },
       ],
       sum_other_doc_count: 0,
     },
@@ -1663,11 +1916,22 @@ describe('artic_search_artworks facets', () => {
     expect(structuredOf<SearchRun>(await search())).not.toHaveProperty('facets');
   });
 
-  it('returns an empty list for a requested facet the upstream did not aggregate', async () => {
-    serve(searchEnvelope(rows(1), 1));
+  it('returns an empty list for a requested facet with no values', async () => {
+    serve(
+      searchEnvelope(rows(1), 1, {
+        aggregations: { style: { buckets: [], sum_other_doc_count: 0 } },
+      }),
+    );
     const result = await search({ facets: ['style'] });
     expect(structuredOf<SearchRun>(result).facets).toEqual({ style: [] });
     expect(textOf(result)).toMatch(/### style\nNo values\./);
+  });
+
+  it('fails a response missing a requested facet rather than reporting it empty', async () => {
+    serve(searchEnvelope(rows(1), 1));
+    const result = await search({ facets: ['style'] });
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(textOf(result)).toContain('not the expected JSON envelope');
   });
 
   it('renders every facet value, count, and artist id that structuredContent carries', async () => {
@@ -1711,6 +1975,9 @@ describe('artic_search_artworks facets', () => {
     const text = textOf(result);
     expect(text).toContain(`- ${HOSTILE_INLINE_RENDERED} (2)`);
     expect(text).toContain(`- ${HOSTILE_INLINE_RENDERED} · artist_id 5 (1)`);
+    const blocks = markdownBlocks(text);
+    expect(blocks).toContainEqual(bulletItem(`${HOSTILE_INLINE_TEXT} (2)`));
+    expect(blocks).toContainEqual(bulletItem(`${HOSTILE_INLINE_TEXT} · artist_id 5 (1)`));
     expect(hasNoUnsafeCharacters(text)).toBe(true);
     const out = structuredOf<SearchRun>(result);
     expect(out.facets?.subject).toEqual([{ value: HOSTILE_INLINE, count: 2 }]);
@@ -1896,6 +2163,21 @@ describe('artic_search_artworks format', () => {
     expect(text.split('\n').filter((line) => line.startsWith('# '))).toEqual([
       '# Artworks (1 on this page)',
     ]);
+    const blocks = markdownBlocks(text);
+    expect(blocks.filter((block) => block.type === 'heading').map((block) => block.text)).toEqual([
+      'Artworks (1 on this page)',
+      'Study # Injected title <x> [y] (id 1)',
+      'License',
+    ]);
+    for (const line of [
+      `Artist: ${HOSTILE_INLINE_TEXT} · artist_id 900`,
+      `Date: ${HOSTILE_INLINE_TEXT} · start 1890 · end 1890`,
+      `Medium: ${HOSTILE_INLINE_TEXT}`,
+      `Public domain: yes · On view: no · Gallery: ${HOSTILE_INLINE_TEXT}`,
+      `Image alt text: ${HOSTILE_INLINE_TEXT}`,
+    ]) {
+      expect(blocks).toContainEqual(bulletItem(line));
+    }
 
     const licenseLines = text.slice(text.indexOf('## License')).split('\n').slice(1);
     expect(licenseLines).toEqual(['> License one', '> \\# Fake heading', '>', '> License three']);
@@ -1984,8 +2266,9 @@ describe('artic_search_artworks upstream failures', () => {
     expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
-  it('declares the six contract reasons with their codes', () => {
+  it('declares the seven contract reasons with their codes', () => {
     expect(searchArtworks.errors?.map((entry) => [entry.reason, entry.code])).toEqual([
+      ['query_without_terms', JsonRpcErrorCode.ValidationError],
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['invalid_year_range', JsonRpcErrorCode.ValidationError],
       ['conflicting_acquisition_year', JsonRpcErrorCode.ValidationError],
@@ -2023,8 +2306,11 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
     new URLSearchParams({ params: String(searchCallOf(fetchFake).init.body) }).toString().length;
 
   it('posts the search past the firewall and returns its results on both surfaces', async () => {
+    const aggregations = Object.fromEntries(
+      LONG_SEARCH.facets.map((name) => [name, { buckets: [], sum_other_doc_count: 0 }]),
+    );
     const fetchFake = installAicService(
-      scriptedFetch(behindFirewall(jsonResponder(searchEnvelope(rows(2), 2)))),
+      scriptedFetch(behindFirewall(jsonResponder(searchEnvelope(rows(2), 2, { aggregations })))),
     );
     const result = await search(LONG_SEARCH);
     const out = structuredOf<SearchRun>(result);

@@ -186,9 +186,40 @@ export const UPSTREAM_FAILURES: readonly UpstreamFailureCase[] = [
 export const HOSTILE_INLINE =
   'Bad [link](https://example.test) <img src=x> end\r\n# Injected heading\u0007\u001b\u007f\u009b\u202e\u2066 tail';
 
-/** What `inlineSafe(HOSTILE_INLINE)` must render: flattened, escaped, controls stripped. */
+/**
+ * What `inlineSafe(HOSTILE_INLINE)` must render: escaped, controls stripped,
+ * and the CRLF kept as a hard break before an escaped heading marker.
+ */
 export const HOSTILE_INLINE_RENDERED =
-  'Bad \\[link\\](https://example.test) \\<img src=x> end # Injected heading tail';
+  'Bad \\[link\\](https://example.test) \\<img src=x> end\\\n\\# Injected heading tail';
+
+/** What a CommonMark parse reads back from `HOSTILE_INLINE_RENDERED`: the value's two lines, controls stripped. */
+export const HOSTILE_INLINE_TEXT =
+  'Bad [link](https://example.test) <img src=x> end\n# Injected heading tail';
+
+/**
+ * Multi-line catalog values: artist and dimensions of artwork 105203, edition
+ * of 245118, date of 156538, and copyright notice of 151424 as the API returns
+ * them, plus a synthetic medium broken by CRLF and a credit line broken by NEL,
+ * LINE SEPARATOR, and PARAGRAPH SEPARATOR.
+ */
+export const MULTI_LINE_VALUES = {
+  artist_display: 'Frank Lloyd Wright\nAmerican, 1867-1959',
+  dimensions:
+    'Center panel: 35 1/4 × 43 in. (89.5 × 109.2 cm)\nTwo side panels: 36 × 7 3/4 in. (91.4 × 19.7 cm) (each)',
+  edition: 'New York: Letter Edged in Black Press\nNo. 1 (Feb. 1968)-no. 6 (Dec. 1968)',
+  date_display: '1893/94 (original built)\n1972 (original demolished)\n1976/77 (reconstructed)',
+  copyright_notice:
+    '© Salvador Dalí, Fundació Gala-Salvador Dalí / Artists Rights Society (ARS), New York,\n2018',
+  medium: 'Oil on canvas\r\nmounted on panel',
+  credit_line: `Gift of the artist${String.fromCodePoint(0x85)}Restricted gift of the Friends${String.fromCodePoint(0x2028)}of Prints${String.fromCodePoint(0x2029)}and Drawings`,
+} as const;
+
+/** CRLF, CR, LF, NEL, LINE SEPARATOR, and PARAGRAPH SEPARATOR. */
+const LINE_BREAK = new RegExp(`\\r\\n|[\\r\\n${String.fromCodePoint(0x85, 0x2028, 0x2029)}]`, 'g');
+
+/** `value` with each line break read as LF, as `inlineSafe` and `quoteBlock` read it. */
+export const asLines = (value: string) => value.replace(LINE_BREAK, '\n');
 
 /** Asserts a rendered text carries no raw control or bidi characters and no CR. */
 export function hasNoUnsafeCharacters(text: string): boolean {

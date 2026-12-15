@@ -31,6 +31,7 @@ import {
   errorOf,
   HOSTILE_INLINE,
   HOSTILE_INLINE_RENDERED,
+  HOSTILE_INLINE_TEXT,
   hasNoUnsafeCharacters,
   installAicService,
   structuredOf,
@@ -45,7 +46,7 @@ import {
   envelope,
   searchEnvelope,
 } from '../fixtures/aic-upstream.js';
-import { markdownText } from '../fixtures/markdown.js';
+import { bulletItem, markdownBlocks, markdownText } from '../fixtures/markdown.js';
 
 interface ArtistsRun {
   artists: Record<string, unknown>[];
@@ -430,6 +431,94 @@ describe('artic_search_artists query request', () => {
   });
 });
 
+// --- Query text ---------------------------------------------------------------------------------------
+
+describe('artic_search_artists query text', () => {
+  const MATCH_ALL = 'query * matched every agent; only the other filters applied.';
+
+  it('lists agents by birth year under query *, saying so on both surfaces', async () => {
+    const fetchFake = serveSearch(agents(10), 46);
+    const result = await find({ query: '*', born_from: 1840, born_to: 1841 });
+    const out = structuredOf<ArtistsRun>(result);
+    expect(bodyTo(fetchFake, AGENTS_SEARCH)).toMatchObject({
+      q: '*',
+      query: {
+        bool: {
+          must: [
+            {
+              simple_query_string: {
+                query: '*',
+                fields: ['title', 'alt_titles', 'sort_title'],
+                default_operator: 'and',
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(filtersTo(fetchFake, AGENTS_SEARCH)).toContainEqual({
+      range: { birth_date: { gte: 1840, lte: 1841 } },
+    });
+    expect(out).toMatchObject({ totalCount: 46, shown: 10, next_page: 2 });
+    expect(out.notice).toBe(`${MATCH_ALL} More matches: call again with page 2.`);
+    const rendered = result.content.map((block) => (block.type === 'text' ? block.text : ''));
+    expect(markdownText(rendered.join('\n\n'))).toContain(MATCH_ALL);
+  });
+
+  it('gives no query advice when query * matches nothing under the filters', async () => {
+    serveSearch([], 0);
+    const out = structuredOf<ArtistsRun>(await find({ query: '*', born_from: 2099 }));
+    expect(out.notice).toBe(
+      `${MATCH_ALL} No agents matched. Set artists_only false to include donors and organizations. Widen born_from/born_to.`,
+    );
+  });
+
+  it('sends a name with lone punctuation as typed, without the notice', async () => {
+    const fetchFake = serveSearch([agentRecord(5707)]);
+    const out = structuredOf<ArtistsRun>(await find({ query: 'Currier & Ives' }));
+    expect(bodyTo(fetchFake, AGENTS_SEARCH)).toMatchObject({
+      q: 'Currier & Ives',
+      query: { bool: { must: [{ simple_query_string: { query: 'Currier & Ives' } }] } },
+    });
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('refuses a query with no term before any upstream call, on both surfaces', async () => {
+    const fetchFake = serve({});
+    const result = await find({ query: '-*', born_from: 1840 });
+    const error = errorOf(result);
+    expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+    expect(error.data.reason).toBe('query_without_terms');
+    expect(error.message).toBe(
+      'query holds no word or number to search for; try a name such as "Monet".',
+    );
+    expect(error.data.recovery?.hint).toBe(
+      'Put a name in query, or send query * alone to list agents by artists_only, born_from, and born_to.',
+    );
+    expect(markdownText(textOf(result))).toContain(
+      'query holds no word or number to search for; try a name such as "Monet".\nRecovery: Put a name in query, or send query * alone',
+    );
+    expect(fetchFake).not.toHaveBeenCalled();
+  });
+
+  it('checks query against ids before its text', async () => {
+    serve({});
+    expect(errorOf(await find({ query: '-*', ids: [5] })).data.reason).toBe(
+      'query_and_ids_conflict',
+    );
+  });
+
+  it('declares query_without_terms as a caller-input notice', () => {
+    expect(
+      searchArtists.errors?.find((entry) => entry.reason === 'query_without_terms'),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      severity: 'notice',
+    });
+  });
+});
+
 // --- Page and range guards ---------------------------------------------------------------------------
 
 describe('artic_search_artists guards', () => {
@@ -619,20 +708,14 @@ describe('artic_search_artists paging and enrichment', () => {
     expect(out).toMatchObject({ has_more: true, next_page: 40 });
   });
 
-  it('skips upstream rows with no integer id and counts only what it returns', async () => {
-    serveSearch([agentRecord(1), { title: 'no id' }, null, { id: 'x' }], 4);
-    const out = structuredOf<ArtistsRun>(await find({ query: 'a' }));
-    expect(out.artists.map((artist) => artist.id)).toEqual([1]);
-    expect(out.shown).toBe(1);
-  });
-
-  it('falls back to the row count when the envelope reports no total', async () => {
-    serve({
-      search: jsonResponder({ data: [agentRecord(1)], info: { license_text: 'x' } }),
-      stats: statsFor(),
-    });
-    const out = structuredOf<ArtistsRun>(await find({ query: 'a' }));
-    expect(out).toMatchObject({ totalCount: 1, shown: 1, has_more: false });
+  it.each([
+    ['a row that has no integer id', searchEnvelope([agentRecord(1), { title: 'no id' }], 2)],
+    ['no total', { data: [agentRecord(1)], info: { license_text: 'x' } }],
+  ])('fails a page with %s rather than skipping rows or counting them', async (_shape, body) => {
+    serve({ search: jsonResponder(body), stats: statsFor() });
+    const result = await find({ query: 'a' });
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(textOf(result)).toContain('not the expected JSON envelope');
   });
 
   it('defaults the license text to empty when the envelope omits it', async () => {
@@ -925,6 +1008,7 @@ describe('artic_search_artists degraded artwork counts', () => {
     ['a 429 rate limit', jsonResponder({}, 429, { 'retry-after': '0' })],
     ['a 500 server error', textResponder('upstream exploded', 500)],
     ['an unreadable 200 body', textResponder('<html>maintenance</html>', 200)],
+    ['a 200 body without the aggregation', jsonResponder({ data: [], pagination: { total: 46 } })],
     ['a 400 from the search backend', textResponder('400 Bad Request: {"error":"x"}', 400)],
     ['a 403 API refusal', jsonResponder({ status: 403, error: 'Forbidden', detail: 'x' }, 403)],
   ];
@@ -1073,10 +1157,11 @@ describe('artic_search_artists upstream failures', () => {
     expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
-  it('declares the seven contract reasons with their codes', () => {
+  it('declares the eight contract reasons with their codes', () => {
     expect(searchArtists.errors?.map((entry) => [entry.reason, entry.code])).toEqual([
       ['query_or_ids_required', JsonRpcErrorCode.ValidationError],
       ['query_and_ids_conflict', JsonRpcErrorCode.ValidationError],
+      ['query_without_terms', JsonRpcErrorCode.ValidationError],
       ['invalid_year_range', JsonRpcErrorCode.ValidationError],
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['rate_limited', JsonRpcErrorCode.RateLimited],
@@ -1226,6 +1311,19 @@ describe('artic_search_artists format', () => {
     expect(text.split('\n').filter((line) => line.startsWith('# '))).toEqual([
       '# Agents (1 on this page)',
     ]);
+    const blocks = markdownBlocks(text);
+    expect(blocks.filter((block) => block.type === 'heading').map((block) => block.text)).toEqual([
+      'Agents (1 on this page)',
+      'Name # Injected name <x> [y] (id 1)',
+      'Biography',
+      'License',
+    ]);
+    expect(blocks).toContainEqual(bulletItem(`Sort name: ${HOSTILE_INLINE_TEXT}`));
+    expect(blocks).toContainEqual(bulletItem(`Artist: yes · Agent type: ${HOSTILE_INLINE_TEXT}`));
+    expect(blocks).toContainEqual(bulletItem(`Other names: ${HOSTILE_INLINE_TEXT}; Plain Alias`));
+    expect(blocks).toContainEqual(
+      bulletItem(`Work # Injected work [z], ${HOSTILE_INLINE_TEXT} (id 7)`, 2),
+    );
     const biography = text.slice(text.indexOf('### Biography')).split('\n').slice(1, 5);
     expect(biography).toEqual(['> Line one', '> \\# Fake heading', '>', '> Line three']);
 

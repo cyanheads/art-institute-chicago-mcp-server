@@ -11,6 +11,7 @@ import { JsonRpcErrorCode, McpError, rateLimited } from '@cyanheads/mcp-ts-core/
 import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer, logger, type Pacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { VocabularySchema } from '@/services/aic/types.js';
 import {
   API_ORIGIN,
   artworkParams,
@@ -18,6 +19,7 @@ import {
   byIdsResponder,
   createTestService,
   EXHIBITION_WHEN_FILTERS,
+  emptyResponder,
   envelopeOfBytes,
   exhibitionFromClause,
   exhibitionToClause,
@@ -63,6 +65,7 @@ import {
   IIIF_URL,
   IMAGE_ID,
   inCopyrightArtworkRecord,
+  LIVE_ENVELOPES,
   MOBILE_SOUND_LICENSE,
   mobileSoundRecord,
   NBSP,
@@ -79,7 +82,6 @@ import {
 const MIB = 1024 * 1024;
 const MINUTE = 60_000;
 
-const emptySearch = () => jsonResponder(searchEnvelope([]));
 const makeCtx = () => createMockContext();
 
 afterEach(() => {
@@ -368,7 +370,7 @@ describe('AicService status classification', () => {
 
     it('recovers from a 5xx on a later attempt', async () => {
       const { service, fetch } = createTestService(
-        scriptedFetch(jsonResponder({}, 503), jsonResponder({}, 500), emptySearch()),
+        scriptedFetch(jsonResponder({}, 503), jsonResponder({}, 500), emptyResponder),
       );
       await expect(search(service)).resolves.toMatchObject({ artworks: [], total: 0 });
       expect(fetch).toHaveBeenCalledTimes(3);
@@ -409,6 +411,12 @@ describe('AicService status classification', () => {
       ['null data', jsonResponder({ data: null })],
       ['a JSON null', textResponder('null', 200)],
       ['a truncated JSON body', textResponder('{"data":[{"id":1', 200)],
+      ['an empty data array without pagination', jsonResponder({ data: [] })],
+      ['rows without pagination', jsonResponder(envelope([artworkRecord(111628)]))],
+      [
+        'rows that are null or carry no id',
+        jsonResponder(searchEnvelope([null, { title: 'Nighthawks' }], 2)),
+      ],
     ])('maps %s to ServiceUnavailable (unreadable response)', async (_name, responder) => {
       const { service, fetch } = createTestService(scriptedFetch(responder));
       const error = await rejection(search(service));
@@ -428,14 +436,347 @@ describe('AicService status classification', () => {
       await expect(search(service)).resolves.toMatchObject({ total: 1 });
     });
 
-    it('accepts an envelope with an empty data array', async () => {
-      const { service } = createTestService(scriptedFetch(jsonResponder({ data: [] })));
+    it('accepts an envelope with an empty data array and a zero total', async () => {
+      const { service } = createTestService(
+        scriptedFetch(jsonResponder({ data: [], pagination: { total: 0 } })),
+      );
       await expect(search(service)).resolves.toMatchObject({
         artworks: [],
         total: 0,
         license_text: '',
       });
     });
+  });
+});
+
+// --- Response schemas ---------------------------------------------------------------------
+
+describe('AicService response schemas', () => {
+  type Service = TestService['service'];
+  const ctx = makeCtx();
+  const terms = (buckets: unknown[] = [], sumOtherDocCount = 0) => ({
+    buckets,
+    sum_other_doc_count: sumOtherDocCount,
+  });
+  const topHits = (sources: unknown[] = []) => ({
+    hits: { hits: sources.map((_source) => ({ _source })) },
+  });
+  const facetBody = (aggregations: Record<string, unknown>) =>
+    searchEnvelope([], 0, { aggregations });
+
+  /** Every reader of an upstream body, named for the response shape its request selects. */
+  const readers = {
+    'artwork search': (s: Service) => s.searchArtworks(artworkParams(), ctx),
+    'artwork search with facets': (s: Service) =>
+      s.searchArtworks(artworkParams({ facets: ['department', 'artist'] }), ctx),
+    'agent search': (s: Service) =>
+      s.searchAgents({ query: 'monet', artists_only: false, limit: 10, page: 1 }, ctx),
+    'exhibition search': (s: Service) =>
+      s.searchExhibitions({ sort: 'start_desc', when: 'any', limit: 10, page: 1 }, ctx),
+    'audio-guide search': (s: Service) =>
+      s.searchMobileSounds({ query: 'monet', limit: 2, page: 1 }, ctx),
+    'artist work stats': (s: Service) => s.artistWorkStats([35809], ctx),
+    vocabulary: (s: Service) =>
+      s.aggregate('subject_titles.keyword', { public_domain_only: false }, ctx),
+    'artworks by id': (s: Service) => s.getArtworks([111628], [], ctx),
+    'agents by id': (s: Service) => s.getAgents([35809], ctx),
+    'sounds by id': (s: Service) => s.getSounds([soundUuid(1)], ctx),
+    'texts by id': (s: Service) => s.getTexts([textUuid(1)], ctx),
+    'sections by id': (s: Service) => s.getSections([421375], ctx),
+  } satisfies Record<string, (s: Service) => Promise<unknown>>;
+  type Reader = keyof typeof readers;
+
+  const REJECTED: [Reader, string, unknown][] = [
+    ['artwork search', 'rows without pagination', envelope([artworkRecord(111628)])],
+    ['artwork search', 'pagination without a total', { data: [], pagination: {} }],
+    ['artwork search', 'a total left undefined', { data: [], pagination: { total: undefined } }],
+    ['artwork search', 'a null total', { data: [], pagination: { total: null } }],
+    ['artwork search', 'a string total', { data: [], pagination: { total: 'many' } }],
+    ['artwork search', 'a fractional total', { data: [], pagination: { total: 1.5 } }],
+    ['artwork search', 'a negative total', { data: [], pagination: { total: -1 } }],
+    ['artwork search', 'null pagination', { data: [], pagination: null }],
+    ['artwork search', 'a null row', searchEnvelope([null, artworkRecord(1)], 2)],
+    ['artwork search', 'a row without an id', searchEnvelope([{ title: 'Nighthawks' }], 1)],
+    ['artwork search', 'a string id', searchEnvelope([artworkRecord(1, { id: '111628' })], 1)],
+    ['artwork search', 'a fractional id', searchEnvelope([artworkRecord(1, { id: 1.5 })], 1)],
+    ['artwork search with facets', 'no aggregations', searchEnvelope([], 0)],
+    ['artwork search with facets', 'a requested facet missing', facetBody({ department: terms() })],
+    [
+      'artwork search with facets',
+      'an aggregation without buckets',
+      facetBody({ department: { sum_other_doc_count: 0 }, artist: terms() }),
+    ],
+    [
+      'artwork search with facets',
+      'an aggregation without its remainder count',
+      facetBody({ department: { buckets: [] }, artist: terms() }),
+    ],
+    [
+      'artwork search with facets',
+      'a boolean bucket key',
+      facetBody({ department: terms([{ key: true, doc_count: 1 }]), artist: terms() }),
+    ],
+    [
+      'artwork search with facets',
+      'a bucket without a count',
+      facetBody({ department: terms([{ key: 'Prints and Drawings' }]), artist: terms() }),
+    ],
+    [
+      'artwork search with facets',
+      'an artist bucket without its label hits',
+      facetBody({ department: terms(), artist: terms([{ key: 900, doc_count: 1 }]) }),
+    ],
+    [
+      'artwork search with facets',
+      'an artist label without hits.hits',
+      facetBody({
+        department: terms(),
+        artist: terms([{ key: 900, doc_count: 1, label: { hits: { total: 1 } } }]),
+      }),
+    ],
+    [
+      'artwork search with facets',
+      'an artist label hit that is null',
+      facetBody({
+        department: terms(),
+        artist: terms([{ key: 900, doc_count: 1, label: { hits: { hits: [null] } } }]),
+      }),
+    ],
+    ['agent search', 'rows without pagination', envelope([agentRecord(35809)])],
+    ['agent search', 'a string id', searchEnvelope([agentRecord(35809, { id: '35809' })], 1)],
+    ['exhibition search', 'rows without pagination', envelope([exhibitionRecord(9036)])],
+    ['audio-guide search', 'rows without pagination', envelope([mobileSoundRecord(1675)])],
+    ['artist work stats', 'no aggregations', { data: [], pagination: { total: 46 } }],
+    [
+      'artist work stats',
+      'a bucket without its works hits',
+      aggregationEnvelope('by_artist', [{ key: 35809, doc_count: 46 }]),
+    ],
+    [
+      'artist work stats',
+      'works without hits.hits',
+      aggregationEnvelope('by_artist', [{ key: 35809, doc_count: 46, works: { hits: {} } }]),
+    ],
+    [
+      'artist work stats',
+      'an aggregation without its remainder count',
+      searchEnvelope([], 0, { aggregations: { by_artist: { buckets: [] } } }),
+    ],
+    ['vocabulary', 'no aggregations', { data: [], pagination: { total: 133425 } }],
+    [
+      'vocabulary',
+      'an aggregation without its remainder count',
+      searchEnvelope([], 0, { aggregations: { v: { buckets: [] } } }),
+    ],
+    ['vocabulary', 'an object bucket key', aggregationEnvelope('v', [{ key: {}, doc_count: 1 }])],
+    [
+      'vocabulary',
+      'a fractional count',
+      aggregationEnvelope('v', [{ key: 'landscape', doc_count: 1.5 }]),
+    ],
+    ['artworks by id', 'a row without an id', envelope([{ title: 'Nighthawks' }])],
+    ['artworks by id', 'a string id', envelope([artworkRecord(1, { id: '111628' })])],
+    ['agents by id', 'a null id', envelope([agentRecord(35809, { id: null })])],
+    ['sounds by id', 'a numeric id', envelope([soundRecord(soundUuid(1), { id: 5 })])],
+    ['sounds by id', 'a null row', envelope([null, soundRecord(soundUuid(1))])],
+    ['texts by id', 'a numeric id', envelope([textRecord(textUuid(1), { id: 5 })])],
+    ['sections by id', 'a string id', envelope([sectionRecord(421375, { id: '421375' })])],
+    [
+      'sections by id',
+      'an id past the safe integers',
+      envelope([sectionRecord(421375, { id: 2 ** 53 })]),
+    ],
+  ];
+
+  it.each(REJECTED)(
+    '%s: fails a body with %s as unreadable, retried and never cached',
+    async (reader, _shape, body) => {
+      const { service, fetch } = createTestService(scriptedFetch(jsonResponder(body)));
+      const error = await rejection(readers[reader](service));
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(error.message).toContain(
+        'The Art Institute API sent an unreadable response (HTTP 200, not the expected JSON envelope).',
+      );
+      expect(fetch).toHaveBeenCalledTimes(3);
+      await rejection(readers[reader](service));
+      expect(fetch).toHaveBeenCalledTimes(6);
+    },
+  );
+
+  it.each(Object.keys(readers) as Reader[])(
+    '%s: fails a JSON null and invalid JSON as unreadable',
+    async (reader) => {
+      for (const responder of [textResponder('null'), textResponder('{"data":[')]) {
+        const { service, fetch } = createTestService(scriptedFetch(responder));
+        const error = await rejection(readers[reader](service));
+        expect(error.message).toContain('not the expected JSON envelope');
+        expect(fetch).toHaveBeenCalledTimes(3);
+      }
+    },
+  );
+
+  const ACCEPTED: [Reader, string, unknown][] = [
+    [
+      'artwork search',
+      'a counts-only page, whose total_pages and current_page are null',
+      {
+        pagination: { total: 0, limit: 0, offset: 0, total_pages: null, current_page: null },
+        data: [],
+      },
+    ],
+    [
+      'artwork search',
+      'fields it does not read',
+      {
+        ...searchEnvelope([artworkRecord(1, { _score: 3.2, color: { h: 1 } })], 1),
+        preference: null,
+      },
+    ],
+    [
+      'artwork search with facets',
+      'zero matches, every requested aggregation with no buckets',
+      facetBody({ department: terms(), artist: terms() }),
+    ],
+    [
+      'artwork search with facets',
+      'string keys, number keys, and an artist label with no hits',
+      facetBody({
+        department: terms([{ key: 'Arts of the Americas', doc_count: 3 }], 0),
+        artist: terms([{ key: 34996, doc_count: 2, label: topHits() }], 2),
+      }),
+    ],
+    ['agent search', 'a page of agents', searchEnvelope([agentRecord(35809)], 1)],
+    ['exhibition search', 'a page of exhibitions', searchEnvelope([exhibitionRecord(9036)], 1)],
+    ['audio-guide search', 'a page of stops', searchEnvelope([mobileSoundRecord(1675)], 1)],
+    [
+      'artist work stats',
+      'no pagination and no bucket for the agent',
+      { data: [], aggregations: { by_artist: terms() } },
+    ],
+    [
+      'vocabulary',
+      'no pagination, with string and number keys',
+      {
+        data: [],
+        aggregations: {
+          v: terms([
+            { key: 'landscape', doc_count: 2 },
+            { key: 240, doc_count: 1 },
+          ]),
+        },
+      },
+    ],
+    ['artworks by id', 'no pagination', envelope([artworkRecord(111628)])],
+    ['agents by id', 'no pagination', envelope([agentRecord(35809)])],
+    ['sounds by id', 'no pagination', envelope([soundRecord(soundUuid(1))])],
+    ['texts by id', 'no pagination', envelope([textRecord(textUuid(1))])],
+    ['sections by id', 'no pagination', envelope([sectionRecord(421375)])],
+  ];
+
+  it.each(ACCEPTED)('%s: reads a body with %s', async (reader, _shape, body) => {
+    const { service, fetch } = createTestService(scriptedFetch(jsonResponder(body)));
+    await expect(readers[reader](service)).resolves.toBeDefined();
+    await readers[reader](service);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(Object.keys(readers) as Reader[])(
+    '%s: reads the envelope shape the live API serves',
+    async (reader) => {
+      const { service } = createTestService(scriptedFetch(jsonResponder(LIVE_ENVELOPES[reader])));
+      await expect(readers[reader](service)).resolves.toBeDefined();
+    },
+  );
+
+  it('reads the live counts and labels, not defaults', async () => {
+    const run = async <R extends Reader>(reader: R) => {
+      const { service } = createTestService(scriptedFetch(jsonResponder(LIVE_ENVELOPES[reader])));
+      return (await readers[reader](service)) as Awaited<ReturnType<(typeof readers)[R]>>;
+    };
+    const facets = await run('artwork search with facets');
+    expect(facets.total).toBe(8);
+    expect(facets.facets?.artist).toEqual([
+      { artist_id: 34996, count: 4, name: 'Synthetic Artist' },
+    ]);
+    const stats = await run('artist work stats');
+    expect(stats.get(35809)).toMatchObject({ artwork_count: 46, sample_works: [{ id: 14598 }] });
+    const vocabulary = await run('vocabulary');
+    expect(vocabulary.buckets).toHaveLength(2);
+    expect(vocabulary.sum_other_doc_count).toBe(0);
+  });
+
+  it('parses a fetched body once and reads a cache hit back without parsing it again', async () => {
+    const parses = [vi.spyOn(VocabularySchema, 'safeParse'), vi.spyOn(VocabularySchema, 'parse')];
+    const { service, fetch } = createTestService(
+      scriptedFetch(jsonResponder(LIVE_ENVELOPES.vocabulary)),
+    );
+    const first = await readers.vocabulary(service);
+    const second = await readers.vocabulary(service);
+    expect(second).toEqual(first);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(parses.reduce((total, spy) => total + spy.mock.calls.length, 0)).toBe(1);
+  });
+
+  it('recovers when a later attempt returns a body that matches', async () => {
+    const { service, fetch } = createTestService(
+      scriptedFetch(
+        jsonResponder(envelope([artworkRecord(111628)])),
+        jsonResponder(searchEnvelope([artworkRecord(111628)], 1)),
+      ),
+    );
+    const result = await service.searchArtworks(artworkParams(), ctx);
+    expect(result.total).toBe(1);
+    expect(result.artworks.map((artwork) => artwork.id)).toEqual([111628]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('caches the body that matched, not the one that failed before it', async () => {
+    const { service, fetch } = createTestService(
+      scriptedFetch(
+        jsonResponder({ data: [], pagination: { total: 133425 } }),
+        jsonResponder(aggregationEnvelope('v', [{ key: 'landscape', doc_count: 9 }])),
+      ),
+      { retry: { baseDelayMs: 0, maxRetries: 0 } },
+    );
+    const run = () =>
+      service.aggregate('subject_titles.keyword', { public_domain_only: false }, ctx);
+    await rejection(run());
+    const second = await run();
+    const third = await run();
+    expect(second.buckets).toEqual([{ key: 'landscape', doc_count: 9 }]);
+    expect(third).toEqual(second);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps the schema's findings off the caller's error and in the process log only", async () => {
+    const processLog = vi.spyOn(logger, 'debug');
+    const logCtx = makeCtx();
+    const { service } = createTestService(
+      scriptedFetch(jsonResponder({ data: [{ id: 'not-a-number' }], pagination: {} })),
+      { retry: { baseDelayMs: 0, maxRetries: 0 } },
+    );
+    const error = await rejection(service.searchArtworks(artworkParams(), logCtx));
+    expect(error.message).toBe(
+      'The Art Institute API sent an unreadable response (HTTP 200, not the expected JSON envelope). (failed after 1 attempt)',
+    );
+    expect(error.data).toMatchObject({ status: 200 });
+    expect(JSON.stringify(error.data)).not.toMatch(/pagination|not-a-number|expected|issues/);
+    const clientLog = (logCtx.log as MockContextLogger).calls;
+    expect(JSON.stringify(clientLog)).not.toMatch(/pagination|data\.0\.id/);
+    expect(processLog).toHaveBeenCalledWith(
+      'Art Institute API response did not match its schema',
+      expect.objectContaining({
+        requestId: logCtx.requestId,
+        extra: expect.objectContaining({
+          path: '/artworks/search',
+          status: 200,
+          issues: expect.arrayContaining([
+            expect.stringMatching(/^data\.0\.id: /),
+            expect.stringMatching(/^pagination\.total: /),
+          ]),
+        }),
+      }),
+    );
   });
 });
 
@@ -466,7 +807,7 @@ describe('AicService request boundary', () => {
 
   it('builds search params only from the fixed top-level key allowlist', async () => {
     const allowed = new Set(['q', 'query', 'sort', 'page', 'limit', 'fields', 'aggs']);
-    const { service, fetch } = createTestService(scriptedFetch(jsonResponder(searchEnvelope([]))));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     const ctx = makeCtx();
     await service.searchArtworks(
       artworkParams({
@@ -492,7 +833,7 @@ describe('AicService request boundary', () => {
     await service.searchMobileSounds({ query: 'a', limit: 5, page: 1 }, ctx);
     await service.aggregate(
       'department_title.keyword',
-      { include: '.*', public_domain_only: true, size: 5 },
+      { include: '.*', public_domain_only: true },
       ctx,
     );
     await service.artistWorkStats([1, 2], ctx);
@@ -584,7 +925,7 @@ describe('AicService ranking text', () => {
   it.each(endpoints)(
     '%s filters on the query as typed and ranks on its text without quotes or numbers',
     async (_name, path, call, rest) => {
-      const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
       const query = '"van gogh" | monet 1889';
       await call(service, query);
       expect(new URL(urlOfCall(fetch)).pathname).toBe(path);
@@ -595,7 +936,7 @@ describe('AicService ranking text', () => {
   it.each(endpoints)(
     '%s sends no q when no ranking text remains, keeping the must clause',
     async (_name, _path, call, rest) => {
-      const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
       for (const query of ['"1889"', '#facade']) await call(service, query);
       expect(searchBodyOf(urlOfCall(fetch, 0))).toEqual(rest('"1889"'));
       expect(searchBodyOf(urlOfCall(fetch, 1))).toEqual(rest('#facade'));
@@ -605,7 +946,7 @@ describe('AicService ranking text', () => {
   it.each(endpoints)(
     '%s leaves stop words out of an every-field must clause only, ranking on the query as typed',
     async (name, _path, call, rest) => {
-      const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
       const query = 'Bruegel the Elder';
       await call(service, query);
       const must = name === 'searchAgents' ? query : 'Bruegel Elder';
@@ -614,9 +955,20 @@ describe('AicService ranking text', () => {
   );
 
   it.each(endpoints)(
+    '%s leaves lone punctuation out of an every-field must clause only, ranking on the query as typed',
+    async (name, _path, call, rest) => {
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+      const query = 'Currier & the Ives';
+      await call(service, query);
+      const must = name === 'searchAgents' ? query : 'Currier Ives';
+      expect(searchBodyOf(urlOfCall(fetch))).toEqual({ q: query, ...rest(must) });
+    },
+  );
+
+  it.each(endpoints)(
     '%s sends a must clause of only stop words and operators as typed',
     async (_name, _path, call, rest) => {
-      const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
       const query = 'the | a';
       await call(service, query);
       expect(searchBodyOf(urlOfCall(fetch)).query).toEqual(rest(query).query);
@@ -624,7 +976,7 @@ describe('AicService ranking text', () => {
   );
 
   it('keeps q off date-sorted artwork and start-sorted exhibition searches', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchArtworks(artworkParams({ query: '"water lilies"', sort: 'date_asc' }), ctx);
     await service.searchExhibitions(
       { query: '"water lilies"', sort: 'start_asc', when: 'any', limit: 10, page: 1 },
@@ -649,7 +1001,7 @@ describe('AicService ranking text', () => {
     it.each(endpoints)(
       '%s sends a composed (NFC) query as typed in the must clause and q',
       async (_name, _path, call, rest) => {
-        const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+        const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
         await call(service, NFC_QUERY);
         expect(searchBodyOf(urlOfCall(fetch))).toEqual({ q: NFC_RANKING, ...rest(NFC_QUERY) });
       },
@@ -660,9 +1012,9 @@ describe('AicService ranking text', () => {
       async (_name, _path, call, rest) => {
         expect(NFD_QUERY.normalize('NFC')).toBe(NFC_QUERY);
         expect(NFD_QUERY).not.toBe(NFC_QUERY);
-        const nfc = createTestService(scriptedFetch(emptySearch()));
+        const nfc = createTestService(scriptedFetch(emptyResponder));
         await call(nfc.service, NFC_QUERY);
-        const nfd = createTestService(scriptedFetch(emptySearch()));
+        const nfd = createTestService(scriptedFetch(emptyResponder));
         await call(nfd.service, NFD_QUERY);
         expect(urlOfCall(nfd.fetch)).toBe(urlOfCall(nfc.fetch));
         expect(searchBodyOf(urlOfCall(nfd.fetch))).toEqual({
@@ -673,7 +1025,7 @@ describe('AicService ranking text', () => {
     );
 
     it('searchArtworks sends a composed (NFC) artist as typed in its match clause', async () => {
-      const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
       await service.searchArtworks(artworkParams({ artist: NFC_ARTIST }), ctx);
       expect(searchBodyOf(urlOfCall(fetch)).query).toEqual({
         bool: { filter: [artistClause(NFC_ARTIST)] },
@@ -683,9 +1035,9 @@ describe('AicService ranking text', () => {
     it('searchArtworks sends a decomposed (NFD) artist byte for byte as its composed twin', async () => {
       expect(NFD_ARTIST.normalize('NFC')).toBe(NFC_ARTIST);
       expect(NFD_ARTIST).not.toBe(NFC_ARTIST);
-      const nfc = createTestService(scriptedFetch(emptySearch()));
+      const nfc = createTestService(scriptedFetch(emptyResponder));
       await nfc.service.searchArtworks(artworkParams({ artist: NFC_ARTIST }), ctx);
-      const nfd = createTestService(scriptedFetch(emptySearch()));
+      const nfd = createTestService(scriptedFetch(emptyResponder));
       await nfd.service.searchArtworks(artworkParams({ artist: NFD_ARTIST }), ctx);
       expect(urlOfCall(nfd.fetch)).toBe(urlOfCall(nfc.fetch));
       expect(searchBodyOf(urlOfCall(nfd.fetch)).query).toEqual({
@@ -706,7 +1058,7 @@ describe('AicService GET query-string limit', () => {
    * one byte) whose GET query string is `bytes` long, measured on the service's own request.
    */
   async function paramsOfSize(bytes: number) {
-    const probe = createTestService(scriptedFetch(emptySearch()));
+    const probe = createTestService(scriptedFetch(emptyResponder));
     await probe.service.searchArtworks(artworkParams({ query: 'a', sort: 'date_asc' }), ctx);
     const base = queryStringBytes(urlOfCall(probe.fetch));
     return artworkParams({ query: 'a'.repeat(1 + bytes - base), sort: 'date_asc' });
@@ -731,7 +1083,7 @@ describe('AicService GET query-string limit', () => {
 
   it('sends a search with exactly 2,048 bytes of query string as GET', async () => {
     const params = await paramsOfSize(GET_QUERY_LIMIT);
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchArtworks(params, ctx);
     const sent = searchCallOf(fetch);
     expect(sent.method).toBe('GET');
@@ -743,7 +1095,7 @@ describe('AicService GET query-string limit', () => {
 
   it('posts a search with 2,049 bytes of query string to the bare path, its body the JSON a GET would carry', async () => {
     const params = await paramsOfSize(GET_QUERY_LIMIT + 1);
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchArtworks(params, ctx);
     const sent = searchCallOf(fetch);
     expect(sent.method).toBe('POST');
@@ -760,8 +1112,17 @@ describe('AicService GET query-string limit', () => {
   });
 
   it('answers a search the firewall would refuse as a GET', async () => {
+    const aggregations = { department: { buckets: [], sum_other_doc_count: 0 } };
     const { service, fetch } = createTestService(
-      scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([artworkRecord(1)], 1)))),
+      scriptedFetch(
+        behindFirewall(
+          jsonResponder(
+            searchEnvelope([artworkRecord(1)], 1, {
+              aggregations: { ...aggregations, artist: aggregations.department },
+            }),
+          ),
+        ),
+      ),
     );
     const result = await service.searchArtworks(
       artworkParams({ query: 'portrait '.repeat(300), facets: ['department', 'artist'] }),
@@ -784,7 +1145,7 @@ describe('AicService GET query-string limit', () => {
 
   it('keys over-limit searches by their parameters, so different ones never share an entry', async () => {
     const params = await paramsOfSize(GET_QUERY_LIMIT + 10);
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchArtworks(params, ctx);
     await service.searchArtworks({ ...params, query: `${params.query}b` }, ctx);
     await service.searchArtworks({ ...params, page: 2 }, ctx);
@@ -794,7 +1155,7 @@ describe('AicService GET query-string limit', () => {
   });
 
   it('still fails markup in a posted search as request_blocked, without retrying', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(behindFirewall(emptySearch())));
+    const { service, fetch } = createTestService(scriptedFetch(behindFirewall(emptyResponder)));
     const error = await rejection(
       service.searchArtworks(
         artworkParams({ query: `${'portrait '.repeat(300)}<script>alert(1)</script>` }),
@@ -808,15 +1169,15 @@ describe('AicService GET query-string limit', () => {
   });
 
   it('posts an over-limit aggregation through the same rule', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.aggregate(
       'department_title.keyword',
-      { include: `.*${'[aA]'.repeat(600)}.*`, public_domain_only: false, size: 5 },
+      { include: `.*${'[aA]'.repeat(600)}.*`, public_domain_only: false },
       ctx,
     );
     const sent = searchCallOf(fetch);
     expect(sent.method).toBe('POST');
-    expect(sent.body).toMatchObject({ limit: 0, aggs: { v: { terms: { size: 5 } } } });
+    expect(sent.body).toMatchObject({ limit: 0, aggs: { v: { terms: { size: 10000 } } } });
   });
 
   it('keeps the listing-by-ids routes on GET', async () => {
@@ -1011,7 +1372,7 @@ describe.each([
     fetch.mock.calls.map((_call, index) => searchCallOf(fetch, index).method);
 
   it(`sends the search as ${method} with the courtesy headers, never following a redirect`, async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await search(service);
     const sent = searchCallOf(fetch);
     expect(sent.method).toBe(method);
@@ -1106,7 +1467,7 @@ describe.each([
 
   it('rethrows a caller cancellation instead of returning a result', async () => {
     const controller = new AbortController();
-    const { service, fetch } = createTestService(scriptedFetch(hangingResponder, emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(hangingResponder, emptyResponder));
     const pending = rejectionOf(search(service, createMockContext({ signal: controller.signal })));
     await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
     controller.abort(new DOMException('cancelled by caller', 'AbortError'));
@@ -1131,7 +1492,7 @@ describe.each([
       },
     };
     const { service, fetch } = createTestService(
-      scriptedFetch(jsonResponder({}, 503), emptySearch()),
+      scriptedFetch(jsonResponder({}, 503), emptyResponder),
       { pacer },
     );
     await search(service);
@@ -1204,7 +1565,7 @@ describe('AicService deadline and cancellation', () => {
   it('does not call fetch when the signal is already aborted', async () => {
     const controller = new AbortController();
     controller.abort();
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     const ctx = createMockContext({ signal: controller.signal });
     const error = await rejectionOf(service.searchArtworks(artworkParams(), ctx));
     expect((error as Error).name).toBe('AbortError');
@@ -1232,7 +1593,7 @@ describe('AicService pacer', () => {
 
   it('rethrows a pacer shed as rate_limited, keeping retryAfter, without retrying or fetching', async () => {
     const pacer = shedPacer(12);
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()), { pacer });
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), { pacer });
     const error = await rejection(service.searchArtworks(artworkParams(), makeCtx()));
     expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
     expect(error.data).toMatchObject({ reason: 'rate_limited', retryAfter: 12 });
@@ -1243,7 +1604,7 @@ describe('AicService pacer', () => {
   });
 
   it('omits retryAfter when the shed carried none', async () => {
-    const { service } = createTestService(scriptedFetch(emptySearch()), { pacer: shedPacer() });
+    const { service } = createTestService(scriptedFetch(emptyResponder), { pacer: shedPacer() });
     const error = await rejection(service.searchArtworks(artworkParams(), makeCtx()));
     expect(error.data).toMatchObject({ reason: 'rate_limited' });
     expect(error.data).not.toHaveProperty('retryAfter');
@@ -1252,7 +1613,7 @@ describe('AicService pacer', () => {
   it('lets other errors from the pacer through unchanged', async () => {
     const pacer = shedPacer();
     pacer.run.mockRejectedValue(new McpError(JsonRpcErrorCode.RequestCancelled, 'queue disposed'));
-    const { service } = createTestService(scriptedFetch(emptySearch()), { pacer });
+    const { service } = createTestService(scriptedFetch(emptyResponder), { pacer });
     const error = await rejection(service.searchArtworks(artworkParams(), makeCtx()));
     expect(error.code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
@@ -1274,7 +1635,7 @@ describe('AicService pacer', () => {
         return inner.run(task, options);
       },
     };
-    const { service } = createTestService(scriptedFetch(jsonResponder({}, 503), emptySearch()), {
+    const { service } = createTestService(scriptedFetch(jsonResponder({}, 503), emptyResponder), {
       pacer,
       retry: { baseDelayMs: 0, deadlineMs: 5_000 },
     });
@@ -1295,7 +1656,7 @@ describe('AicService pacer', () => {
       (task: (signal: AbortSignal) => Promise<unknown>, options?: object) =>
         inner.run(task, options),
     );
-    const { service } = createTestService(scriptedFetch(emptySearch()), { pacer });
+    const { service } = createTestService(scriptedFetch(emptyResponder), { pacer });
     const ctx = makeCtx();
     await service.searchArtworks(artworkParams({ query: 'a' }), ctx);
     await service.searchArtworks(artworkParams({ query: 'a' }), ctx);
@@ -1305,7 +1666,7 @@ describe('AicService pacer', () => {
 
   it('sheds the second call of a real pacer that cannot start it within the deadline', async () => {
     const pacer = createPacer({ name: 'aic-test-gap', minStartGapMs: MINUTE });
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()), { pacer });
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), { pacer });
     const ctx = makeCtx();
     await service.searchArtworks(artworkParams({ query: 'one' }), ctx);
     const error = await rejection(service.searchArtworks(artworkParams({ query: 'two' }), ctx));
@@ -1320,7 +1681,7 @@ describe('AicService pacer', () => {
     async function behindOneStart(gapMs: number) {
       vi.useFakeTimers();
       const pacer = createPacer({ name: 'aic-test-linked', minStartGapMs: gapMs });
-      const made = createTestService(scriptedFetch(jsonResponder(envelope([]))), { pacer });
+      const made = createTestService(scriptedFetch(emptyResponder), { pacer });
       await made.service.searchArtworks(artworkParams({ query: 'one' }), makeCtx());
       return { ...made, pacer };
     }
@@ -1385,8 +1746,7 @@ describe('AicService pacer', () => {
       ],
       [
         'a vocabulary',
-        (s) =>
-          s.aggregate('style_titles.keyword', { public_domain_only: false, size: 5 }, makeCtx()),
+        (s) => s.aggregate('style_titles.keyword', { public_domain_only: false }, makeCtx()),
       ],
     ])('lets %s wait out its whole deadline', async (_kind, request) => {
       const { fetch, pacer, service } = await behindOneStart(19_000);
@@ -1413,7 +1773,7 @@ describe('AicService pacer', () => {
     it('gives a retried load its own 12 seconds, inside the same deadline', async () => {
       vi.useFakeTimers();
       const pacer = createPacer({ name: 'aic-test-linked-retry', minStartGapMs: 9_000 });
-      const ok = jsonResponder(envelope([]));
+      const ok = emptyResponder;
       const { fetch, service } = createTestService(scriptedFetch(ok, jsonResponder({}, 503), ok), {
         pacer,
       });
@@ -1443,7 +1803,7 @@ describe('AicService pacer', () => {
     it('clips the wait to what remains of a shorter deadline', async () => {
       vi.useFakeTimers();
       const pacer = createPacer({ name: 'aic-test-linked-clip', minStartGapMs: 6_000 });
-      const { fetch, service } = createTestService(scriptedFetch(jsonResponder(envelope([]))), {
+      const { fetch, service } = createTestService(scriptedFetch(emptyResponder), {
         pacer,
         retry: { baseDelayMs: 0, deadlineMs: 5_000 },
       });
@@ -1456,7 +1816,7 @@ describe('AicService pacer', () => {
   });
 
   it('builds a production pacer from requestsPerMinute when none is injected', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()), {
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), {
       productionPacer: true,
       requestsPerMinute: 1,
     });
@@ -1469,7 +1829,7 @@ describe('AicService pacer', () => {
   });
 
   it('closes the production pacer on dispose', async () => {
-    const { service } = createTestService(scriptedFetch(emptySearch()), { productionPacer: true });
+    const { service } = createTestService(scriptedFetch(emptyResponder), { productionPacer: true });
     await service.searchArtworks(artworkParams(), makeCtx());
     expect(() => service.dispose()).not.toThrow();
     expect(() => service.dispose()).not.toThrow();
@@ -1477,7 +1837,7 @@ describe('AicService pacer', () => {
 
   it('disposes an injected pacer', () => {
     const pacer = shedPacer();
-    const { service } = createTestService(scriptedFetch(emptySearch()), { pacer });
+    const { service } = createTestService(scriptedFetch(emptyResponder), { pacer });
     service.dispose();
     expect(pacer.dispose).toHaveBeenCalledTimes(1);
   });
@@ -1582,7 +1942,7 @@ describe('AicService cache', () => {
 
   it('logs a cache hit to the process log only, so no caller learns what another one asked', async () => {
     const processLog = vi.spyOn(logger, 'debug');
-    const { service } = createTestService(scriptedFetch(emptySearch()));
+    const { service } = createTestService(scriptedFetch(emptyResponder));
     const logCtx = makeCtx();
     await service.searchArtworks(artworkParams(), logCtx);
     await service.searchArtworks(artworkParams(), logCtx);
@@ -1598,7 +1958,7 @@ describe('AicService cache', () => {
   });
 
   it('keys by the full request, so any changed parameter is a miss', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchArtworks(artworkParams({ query: 'a' }), ctx);
     await service.searchArtworks(artworkParams({ query: 'b' }), ctx);
     await service.searchArtworks(artworkParams({ query: 'a', page: 2 }), ctx);
@@ -1609,7 +1969,7 @@ describe('AicService cache', () => {
 
   it('does not cache failures', async () => {
     const { service, fetch } = createTestService(
-      scriptedFetch(jsonResponder({}, 429, { 'retry-after': '30' }), emptySearch()),
+      scriptedFetch(jsonResponder({}, 429, { 'retry-after': '30' }), emptyResponder),
     );
     await rejection(service.searchArtworks(artworkParams(), ctx));
     await expect(service.searchArtworks(artworkParams(), ctx)).resolves.toMatchObject({ total: 0 });
@@ -1618,7 +1978,7 @@ describe('AicService cache', () => {
 
   it('does not cache an unreadable 200', async () => {
     const { service, fetch } = createTestService(
-      scriptedFetch(textResponder('nope'), emptySearch()),
+      scriptedFetch(textResponder('nope'), emptyResponder),
       { retry: { baseDelayMs: 0, maxRetries: 0 } },
     );
     await rejection(service.searchArtworks(artworkParams(), ctx));
@@ -1685,12 +2045,12 @@ describe('AicService cache', () => {
       'vocabulary aggregation',
       24 * 60 * MINUTE,
       (s: ReturnType<typeof createTestService>['service']) =>
-        s.aggregate('department_title.keyword', { public_domain_only: false, size: 5 }, ctx),
+        s.aggregate('department_title.keyword', { public_domain_only: false }, ctx),
     ],
   ] as const;
 
   it.each(kinds)('%s is cached for its TTL and refetched at expiry', async (_name, ttl, call) => {
-    const { service, fetch, clock } = createTestService(scriptedFetch(jsonResponder(envelope([]))));
+    const { service, fetch, clock } = createTestService(scriptedFetch(emptyResponder));
     await call(service);
     clock.now += ttl - 1;
     await call(service);
@@ -1736,7 +2096,7 @@ describe('AicService.searchArtworks', () => {
   const ctx = makeCtx();
   const run = async (
     params: Parameters<typeof artworkParams>[0],
-    response: ReturnType<typeof jsonResponder> = emptySearch(),
+    response: ReturnType<typeof jsonResponder> = emptyResponder,
   ) => {
     const test = createTestService(scriptedFetch(response));
     const result = await test.service.searchArtworks(artworkParams(params), ctx);
@@ -1783,6 +2143,7 @@ describe('AicService.searchArtworks', () => {
       public_domain_only: true,
       on_view_only: true,
       has_image: true,
+      has_sound: true,
     });
     const filter = (body.query as { bool: { filter: unknown[] } }).bool.filter;
     expect(filter).toEqual([
@@ -1801,8 +2162,63 @@ describe('AicService.searchArtworks', () => {
       { term: { 'gallery_title.keyword': { value: 'Gallery 240', case_insensitive: true } } },
       { term: { is_public_domain: true } },
       { term: { is_on_view: true } },
-      { exists: { field: 'image_id' } },
+      {
+        bool: {
+          should: [{ exists: { field: 'image_id' } }, { exists: { field: 'alt_image_ids' } }],
+        },
+      },
+      { exists: { field: 'sound_ids' } },
     ]);
+  });
+
+  describe('has_image and has_sound over records', () => {
+    /**
+     * Evaluates the clause subset these flags send: `exists` (false for null, a missing field, or an
+     * empty array, as in Elasticsearch) and a `bool` holding only `should`, which needs one match.
+     * Any other shape throws, so a clause the evaluator cannot read never passes.
+     */
+    const matches = (clause: unknown, record: Record<string, unknown>): boolean => {
+      const entries = Object.entries(clause as Record<string, Record<string, unknown>>);
+      const [kind, spec] = entries[0] ?? [];
+      if (entries.length !== 1 || spec === undefined) throw new Error(JSON.stringify(clause));
+      if (kind === 'exists') {
+        const value = record[String(spec.field)];
+        return value != null && !(Array.isArray(value) && value.length === 0);
+      }
+      const { should, ...rest } = spec as { should?: unknown[] };
+      if (kind !== 'bool' || !should || Object.keys(rest).length > 0) {
+        throw new Error(`Unsupported clause ${JSON.stringify(clause)}`);
+      }
+      return should.some((inner) => matches(inner, record));
+    };
+    const RECORDS = [
+      { id: 1, image_id: IMAGE_ID, alt_image_ids: [], sound_ids: [] },
+      { id: 2, image_id: null, alt_image_ids: [ALT_IMAGE_ID], sound_ids: [soundUuid(2)] },
+      { id: 3, image_id: IMAGE_ID, alt_image_ids: [ALT_IMAGE_ID], sound_ids: null },
+      { id: 4, image_id: null, alt_image_ids: [] },
+      { id: 5, alt_image_ids: null, sound_ids: [soundUuid(5)] },
+    ];
+    const idsMatching = async (params: Parameters<typeof run>[0]) => {
+      const query = (await run(params)).body.query as { bool?: { filter?: unknown[] } } | undefined;
+      const filter = query?.bool?.filter ?? [];
+      return RECORDS.filter((record) => filter.every((clause) => matches(clause, record))).map(
+        ({ id }) => id,
+      );
+    };
+
+    it.each([
+      [
+        'has_image: primary only, alternate only, and both, never neither',
+        { has_image: true },
+        [1, 2, 3],
+      ],
+      ['has_sound: linked recordings only', { has_sound: true }, [2, 5]],
+      ['both flags together', { has_image: true, has_sound: true }, [2]],
+      ['neither flag', {}, [1, 2, 3, 4, 5]],
+      ['both flags false', { has_image: false, has_sound: false }, [1, 2, 3, 4, 5]],
+    ] as const)('matches %s', async (_name, params, ids) => {
+      expect(await idsMatching(params)).toEqual(ids);
+    });
   });
 
   it('adds no filter clauses for unset optional inputs', async () => {
@@ -2139,8 +2555,14 @@ describe('AicService.searchArtworks', () => {
       jsonResponder(
         searchEnvelope([], 37, {
           aggregations: {
-            artist: { buckets: [{ key: 30329, doc_count: 37 }] },
-            department: { buckets: [{ key: 'Arts of the Americas', doc_count: 37 }] },
+            artist: {
+              buckets: [{ key: 30329, doc_count: 37, label: { hits: { hits: [] } } }],
+              sum_other_doc_count: 0,
+            },
+            department: {
+              buckets: [{ key: 'Arts of the Americas', doc_count: 37 }],
+              sum_other_doc_count: 0,
+            },
           },
         }),
       ),
@@ -2195,8 +2617,10 @@ describe('AicService.searchArtworks', () => {
                 doc_count: 2,
                 label: { hits: { hits: [{ _source: { artist_title: null } }] } },
               },
-              { key: 902, doc_count: 1 },
+              { key: 902, doc_count: 1, label: { hits: { hits: [] } } },
+              { key: 903, doc_count: 1, label: { hits: { hits: [{ _source: null }] } } },
             ],
+            sum_other_doc_count: 0,
           },
         },
       }),
@@ -2207,12 +2631,29 @@ describe('AicService.searchArtworks', () => {
       { artist_id: 900, count: 5, name: 'Test Artist' },
       { artist_id: 901, count: 2 },
       { artist_id: 902, count: 1 },
+      { artist_id: 903, count: 1 },
     ]);
   });
 
-  it('returns an empty list for a requested facet the response did not aggregate', async () => {
+  it('returns an empty list for a requested facet with no buckets', async () => {
     const { result } = await run({ facets: ['style', 'artist'] });
     expect(result.facets).toEqual({ style: [], artist: [] });
+  });
+
+  it('fails a response missing a requested facet rather than reporting it empty', async () => {
+    const { service } = createTestService(
+      scriptedFetch(
+        jsonResponder(
+          searchEnvelope([], 0, {
+            aggregations: { artist: { buckets: [], sum_other_doc_count: 0 } },
+          }),
+        ),
+      ),
+    );
+    const error = await rejection(
+      service.searchArtworks(artworkParams({ facets: ['style', 'artist'] }), ctx),
+    );
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
   });
 
   it.each([
@@ -2244,6 +2685,7 @@ describe('AicService.searchArtworks', () => {
                     },
                   },
                 ],
+                sum_other_doc_count: 0,
               },
             },
           }),
@@ -2255,16 +2697,14 @@ describe('AicService.searchArtworks', () => {
     },
   );
 
-  it('reads total from pagination and falls back to the row count', async () => {
+  it('reads total from pagination, never from the row count', async () => {
     const withTotal = await run({}, jsonResponder(searchEnvelope([artworkRecord(1)], 5000)));
     expect(withTotal.result.total).toBe(5000);
-    const without = await run({}, jsonResponder(envelope([artworkRecord(1), artworkRecord(2)])));
-    expect(without.result.total).toBe(2);
-    const garbage = await run(
-      {},
-      jsonResponder({ ...searchEnvelope([artworkRecord(1)]), pagination: { total: 'many' } }),
+    const { service } = createTestService(
+      scriptedFetch(jsonResponder(envelope([artworkRecord(1), artworkRecord(2)]))),
     );
-    expect(garbage.result.total).toBe(1);
+    const error = await rejection(service.searchArtworks(artworkParams(), ctx));
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
   });
 
   it('returns the upstream license text verbatim, or empty when absent', async () => {
@@ -2277,17 +2717,14 @@ describe('AicService.searchArtworks', () => {
     expect(without.result.license_text).toBe('');
   });
 
-  it('skips records without an integer id', async () => {
-    const { result } = await run(
-      {},
-      jsonResponder(
-        searchEnvelope(
-          [artworkRecord(1), null, { title: 'no id' }, { id: '2' }, { id: 1.5 }, artworkRecord(3)],
-          6,
-        ),
+  it('fails a page with a record that has no integer id rather than skipping the record', async () => {
+    const { service } = createTestService(
+      scriptedFetch(
+        jsonResponder(searchEnvelope([artworkRecord(1), { title: 'no id' }, artworkRecord(3)], 3)),
       ),
     );
-    expect(result.artworks.map((a) => a.id)).toEqual([1, 3]);
+    const error = await rejection(service.searchArtworks(artworkParams(), ctx));
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
   });
 
   describe('normalization', () => {
@@ -2558,12 +2995,12 @@ describe('AicService.getArtworks', () => {
     expect(result.missing_ids).toEqual([]);
   });
 
-  it('counts a record without an integer id as missing', async () => {
+  it('fails a listing whose record has no integer id rather than reporting the id missing', async () => {
     const { service } = createTestService(
       scriptedFetch(jsonResponder(envelope([{ id: '1', title: 'x' }]))),
     );
-    const result = await service.getArtworks([1], [], ctx);
-    expect(result.missing_ids).toEqual([1]);
+    const error = await rejection(service.getArtworks([1], [], ctx));
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
   });
 
   it('carries the sound ids beside each record and drops non-string and blank ones', async () => {
@@ -2844,12 +3281,42 @@ describe('AicService.getArtworks', () => {
       expect(result?.alt_images).toEqual([
         {
           url: `${IIIF_URL}/${ALT_IMAGE_ID}/full/843,/0/default.jpg`,
+          url_large: `${IIIF_URL}/${ALT_IMAGE_ID}/full/1686,/0/default.jpg`,
           iiif_info_url: `${IIIF_URL}/${ALT_IMAGE_ID}/info.json`,
         },
       ]);
       const none = await detail(artworkRecord(1, { alt_image_ids: ['../x?y'] }));
       expect(none).not.toHaveProperty('alt_images');
     });
+
+    it.each([
+      ['a public-domain work with a primary image', true, IMAGE_ID],
+      ['a public-domain work with alternates only', true, null],
+      ['an in-copyright work with a primary image', false, IMAGE_ID],
+      ['an in-copyright work with alternates only', false, null],
+    ])(
+      'gives alternates the 1686 px URL only when public domain, as the primary image: %s',
+      async (_name, isPublicDomain, imageId) => {
+        const second = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+        const result = await detail(
+          artworkRecord(1, {
+            is_public_domain: isPublicDomain,
+            image_id: imageId,
+            alt_image_ids: [ALT_IMAGE_ID, second],
+          }),
+        );
+        expect(result?.alt_images).toEqual(
+          [ALT_IMAGE_ID, second].map((id) => ({
+            url: `${IIIF_URL}/${id}/full/843,/0/default.jpg`,
+            ...(isPublicDomain && { url_large: `${IIIF_URL}/${id}/full/1686,/0/default.jpg` }),
+            iiif_info_url: `${IIIF_URL}/${id}/info.json`,
+          })),
+        );
+        // The primary image is never filled from an alternate.
+        if (imageId === null) expect(result).not.toHaveProperty('image');
+        else expect(result?.image?.url).toBe(`${IIIF_URL}/${IMAGE_ID}/full/843,/0/default.jpg`);
+      },
+    );
   });
 });
 
@@ -2902,15 +3369,13 @@ describe('AicService.getSounds', () => {
     expect(result.license_text).toBe('CC0');
   });
 
-  it('drops assets with no content URL or a non-string id, and tolerates null entries', async () => {
+  it('drops assets with no content URL', async () => {
     const { service } = createTestService(
       scriptedFetch(
         jsonResponder(
           envelope([
             soundRecord(soundUuid(1), { content: null }),
             soundRecord(soundUuid(2), { content: '  ' }),
-            null,
-            { id: 7, content: 'https://www.artic.edu/assets/7' },
             soundRecord(soundUuid(3)),
           ]),
         ),
@@ -2967,7 +3432,7 @@ describe('AicService.getSections', () => {
   };
 
   it('searches for the ids by an id terms filter, sized to the list, without the section content', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.getSections([36741370056, 421375], ctx);
     const sent = searchCallOf(fetch);
     expect(new URL(sent.url).pathname).toBe('/api/v1/sections/search');
@@ -3036,17 +3501,14 @@ describe('AicService.getSections', () => {
     expect(result.sections.map((section) => section.id)).toEqual([3, 36741370056]);
   });
 
-  it('drops sections without an http(s) page or a usable id, and tolerates null entries', async () => {
+  it('drops sections without an http(s) page', async () => {
     const result = await sections(
-      [1, 2, 3, 4, 5, 6, 7],
+      [1, 2, 3, 4, 7],
       [
         sectionRecord(1, { web_url: null }),
         sectionRecord(2, { web_url: '  ' }),
         sectionRecord(3, { web_url: 'javascript:alert(1)' }),
         sectionRecord(4, { web_url: '/reader/section/4' }),
-        null,
-        { ...sectionRecord(5), id: '5' },
-        { ...sectionRecord(6), id: 2 ** 53 },
         sectionRecord(7, { web_url: 'http://publications.artic.edu/7' }),
       ],
     );
@@ -3086,7 +3548,7 @@ describe('AicService.getTexts', () => {
   };
 
   it('searches for the uuids by an id terms filter, sized to the list, with the asset fields', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.getTexts([textUuid(2), textUuid(1)], ctx);
     const sent = searchCallOf(fetch);
     expect(new URL(sent.url).pathname).toBe('/api/v1/texts/search');
@@ -3144,7 +3606,6 @@ describe('AicService.getTexts', () => {
         textRecord(textUuid(1), { content: 'A teaching text.' }),
         textRecord(textUuid(2), { content: null }),
         textRecord(textUuid(3), { content: 'javascript:alert(1)' }),
-        null,
         textRecord(textUuid(4)),
       ],
     );
@@ -3387,13 +3848,13 @@ describe('AicService agents', () => {
       expect(stats.get(5)?.artwork_count).toBe(3);
     });
 
-    it('drops top hits that carry no integer id and tolerates a bucket with no hits', async () => {
+    it('drops top hits without an integer id or a source, and counts a bucket with no hits', async () => {
       const { service } = createTestService(
         scriptedFetch(
           jsonResponder(
             aggregationEnvelope('by_artist', [
-              bucket(5, 2, [{ title: 'No id' }, undefined, { id: 8, title: 'Kept' }]),
-              { key: 6, doc_count: 4 },
+              bucket(5, 2, [{ title: 'No id' }, undefined, null, { id: 8, title: 'Kept' }]),
+              bucket(6, 4, []),
             ]),
           ),
         ),
@@ -3403,10 +3864,16 @@ describe('AicService agents', () => {
       expect(stats.get(6)).toEqual({ artwork_count: 4, sample_works: [] });
     });
 
-    it('treats a response with no aggregation as zero counts', async () => {
-      const { service } = createTestService(scriptedFetch(emptySearch()));
-      const stats = await service.artistWorkStats([5], ctx);
-      expect(stats.get(5)).toEqual({ artwork_count: 0, sample_works: [] });
+    it('fails a response with no aggregation rather than counting every agent 0', async () => {
+      const { service, fetch } = createTestService(
+        scriptedFetch(jsonResponder({ data: [], pagination: { total: 46 } }), emptyResponder),
+        { retry: { baseDelayMs: 0, maxRetries: 0 } },
+      );
+      const error = await rejection(service.artistWorkStats([35809], ctx));
+      expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      const stats = await service.artistWorkStats([35809], ctx);
+      expect(stats.get(35809)).toEqual({ artwork_count: 0, sample_works: [] });
+      expect(fetch).toHaveBeenCalledTimes(2);
     });
   });
 });
@@ -3842,7 +4309,7 @@ describe('AicService.searchMobileSounds', () => {
   const ctx = makeCtx();
 
   it('searches stop titles and transcripts with AND semantics', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchMobileSounds({ query: 'water lilies', limit: 5, page: 2 }, ctx);
     const url = urlOfCall(fetch);
     expect(new URL(url).pathname).toBe('/api/v1/mobile-sounds/search');
@@ -3906,14 +4373,14 @@ describe('AicService.searchMobileSounds', () => {
 describe('AicService.aggregate', () => {
   const ctx = makeCtx();
 
-  it('aggregates one keyword field, sized, with no query by default', async () => {
+  it('aggregates one keyword field whole, 10,000 values, with no query by default', async () => {
     const { service, fetch } = createTestService(
       scriptedFetch(jsonResponder(aggregationEnvelope('v', []))),
     );
-    await service.aggregate('style_titles.keyword', { public_domain_only: false, size: 25 }, ctx);
+    await service.aggregate('style_titles.keyword', { public_domain_only: false }, ctx);
     expect(searchBodyOf(urlOfCall(fetch))).toEqual({
       limit: 0,
-      aggs: { v: { terms: { field: 'style_titles.keyword', size: 25 } } },
+      aggs: { v: { terms: { field: 'style_titles.keyword', size: 10000 } } },
     });
   });
 
@@ -3923,13 +4390,13 @@ describe('AicService.aggregate', () => {
     );
     await service.aggregate(
       'style_titles.keyword',
-      { public_domain_only: true, size: 5, include: '.*[iI].*' },
+      { public_domain_only: true, include: '.*[iI].*' },
       ctx,
     );
     expect(searchBodyOf(urlOfCall(fetch))).toEqual({
       limit: 0,
       query: { bool: { filter: [{ term: { is_public_domain: true } }] } },
-      aggs: { v: { terms: { field: 'style_titles.keyword', size: 5, include: '.*[iI].*' } } },
+      aggs: { v: { terms: { field: 'style_titles.keyword', size: 10000, include: '.*[iI].*' } } },
     });
   });
 
@@ -3939,11 +4406,11 @@ describe('AicService.aggregate', () => {
     );
     await service.aggregate(
       'style_titles.keyword',
-      { public_domain_only: false, size: 5, include: '' },
+      { public_domain_only: false, include: '' },
       ctx,
     );
     expect(searchBodyOf(urlOfCall(fetch)).aggs).toEqual({
-      v: { terms: { field: 'style_titles.keyword', size: 5 } },
+      v: { terms: { field: 'style_titles.keyword', size: 10000 } },
     });
   });
 
@@ -3964,7 +4431,7 @@ describe('AicService.aggregate', () => {
     );
     const result = await service.aggregate(
       'style_titles.keyword',
-      { public_domain_only: false, size: 2 },
+      { public_domain_only: false },
       ctx,
     );
     expect(result).toEqual({
@@ -3977,15 +4444,13 @@ describe('AicService.aggregate', () => {
     });
   });
 
-  it('returns no buckets and a zero remainder when the aggregation is absent', async () => {
-    const { service } = createTestService(scriptedFetch(emptySearch()));
-    const result = await service.aggregate(
-      'style_titles.keyword',
-      { public_domain_only: false, size: 2 },
-      ctx,
+  it('fails a response without the aggregation rather than reporting no values', async () => {
+    const { service } = createTestService(scriptedFetch(jsonResponder(searchEnvelope([], 133425))));
+    const error = await rejection(
+      service.aggregate('style_titles.keyword', { public_domain_only: false }, ctx),
     );
-    expect(result.buckets).toEqual([]);
-    expect(result.sum_other_doc_count).toBe(0);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.message).toContain('not the expected JSON envelope');
   });
 });
 
@@ -4042,7 +4507,7 @@ describe('AicService search paging', () => {
         [85, 12],
         [11, 100],
       ] as const) {
-        const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+        const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
         await run(service, { page, limit });
         expect(queryParam(urlOfCall(fetch), 'params')).toBe(
           json(`"page":${page},"limit":${limit}`),
@@ -4052,7 +4517,7 @@ describe('AicService search paging', () => {
   );
 
   it('sends page and limit for a counts-only search on any page', async () => {
-    const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     await service.searchArtworks(artworkParams({ page: 1000, limit: 0 }), ctx);
     expect(queryParam(urlOfCall(fetch), 'params')).toMatch(/^\{"page":1000,"limit":0,"fields":/);
   });
@@ -4067,7 +4532,7 @@ describe('AicService search paging', () => {
         [11, 99, 990, 10],
         [38, 27, 999, 1],
       ] as const) {
-        const { service, fetch } = createTestService(scriptedFetch(emptySearch()));
+        const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
         await run(service, { page, limit });
         expect(queryParam(urlOfCall(fetch), 'params')).toBe(json(`"from":${from},"limit":${left}`));
       }

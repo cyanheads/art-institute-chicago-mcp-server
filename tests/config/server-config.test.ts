@@ -64,7 +64,7 @@ describe('getServerConfig', () => {
         ['artic_search_artists', { query: 'a' }, 1, 10, 100],
         ['artic_search_exhibitions', {}, 1, 10, 100],
         ['artic_search_audio_guide', { query: 'a' }, 1, 2, 100],
-        ['artic_lookup_vocabulary', { vocabulary: 'style' }, 1, 25, 1000],
+        ['artic_lookup_vocabulary', { vocabulary: 'style' }, 1, 25, 10000],
       ] as const;
       for (const [name, args, minimum, defaultLimit, cap] of cases) {
         const tool = allToolDefinitions.find((item) => item.name === name);

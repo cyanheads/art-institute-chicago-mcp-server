@@ -7,7 +7,7 @@
  * @module services/aic/aic-service
  */
 
-import type { Context } from '@cyanheads/mcp-ts-core';
+import type { Context, z } from '@cyanheads/mcp-ts-core';
 import {
   forbidden,
   internalError,
@@ -34,8 +34,8 @@ import {
   httpUrl,
   iiifBaseUrl,
   iiifImageId,
+  iiifImageLinks,
   iiifImageUrl,
-  iiifInfoUrl,
   inlineText,
   integerList,
   manifestUrl,
@@ -61,20 +61,27 @@ import type {
   ArtworkSummary,
   AudioGuideStop,
   Exhibition,
+  FacetAggregations,
   FacetName,
+  IntIdListing,
   PublicationSection,
   RawAgent,
-  RawAggregation,
-  RawArtistFacetHit,
   RawArtwork,
   RawEnvelope,
   RawExhibition,
   RawMediaAsset,
   RawMobileSound,
   RawSection,
-  RawTopHits,
   RelatedMedia,
   SampleWork,
+} from './types.js';
+import {
+  ArtistWorkStatsSchema,
+  artworkSearchSchema,
+  IntIdListingSchema,
+  PagedSearchSchema,
+  StringIdListingSchema,
+  VocabularySchema,
 } from './types.js';
 
 /** Bodies past this are abandoned mid-stream; the largest observed is about 1.58 MB. */
@@ -223,7 +230,10 @@ export interface ArtworkSearchParams {
   department?: string | undefined;
   facets?: readonly FacetName[] | undefined;
   gallery?: string | undefined;
+  /** A primary or alternate image (`image_id` or `alt_image_ids`). */
   has_image: boolean;
+  /** At least one linked sound recording (`sound_ids`). */
+  has_sound: boolean;
   limit: number;
   material?: string | undefined;
   on_view_only: boolean;
@@ -346,12 +356,17 @@ export interface AudioGuideSearchResult {
   total: number;
 }
 
+/**
+ * Values one vocabulary aggregation asks for, and so the most `artic_lookup_vocabulary` serves in
+ * one call. Well above the largest vocabulary, so every list arrives whole.
+ */
+export const VOCABULARY_MAX = 10_000;
+
 export interface AggregateOptions {
   /** Lucene regex the bucket keys must match. */
   include?: string | undefined;
   /** Count over public-domain artworks only. */
   public_domain_only: boolean;
-  size: number;
 }
 
 export interface AggregateResult {
@@ -363,10 +378,17 @@ export interface AggregateResult {
 
 // --- Service ------------------------------------------------------------------
 
-interface FetchedBody {
-  body: RawEnvelope<unknown>;
+interface FetchedBody<T> {
+  /** The body as its schema parsed it. */
+  body: T;
   bytes: number;
   text: string;
+}
+
+/** The schema a request's 2xx body must match, and the path the process log names when it does not. */
+interface ExpectedBody<T> {
+  path: string;
+  schema: z.ZodType<T>;
 }
 
 /** How long one request may take, and how long any attempt of it may queue for a slot. */
@@ -420,16 +442,22 @@ export class AicService {
       fields: ARTWORK_SEARCH_FIELDS,
       ...(facets.length > 0 ? { aggs: facetAggregations(facets) } : {}),
     };
-    const envelope = await this.#search<RawArtwork>('/artworks/search', body, TTL_MS.search, ctx);
+    const envelope = await this.#search(
+      '/artworks/search',
+      body,
+      artworkSearchSchema(facets),
+      TTL_MS.search,
+      ctx,
+    );
     const iiifUrl = iiifBase(envelope);
     let sortApplied: ArtworkSortApplied = params.sort;
     if (!fieldSort) sortApplied = params.query ? 'relevance' : 'popularity';
     return {
-      artworks: records(envelope).map((raw) => toArtworkSummary(raw, iiifUrl)),
+      artworks: envelope.data.map((raw) => toArtworkSummary(raw, iiifUrl)),
       ...(facets.length > 0 ? { facets: parseFacets(envelope.aggregations, facets) } : {}),
       license_text: licenseText(envelope),
       sort_applied: sortApplied,
-      total: totalOf(envelope),
+      total: envelope.pagination.total,
     };
   }
 
@@ -445,7 +473,7 @@ export class AicService {
         .filter((section) => sections.includes(section))
         .flatMap((section) => SECTION_FIELDS[section]),
     ].join(',');
-    const batch = await this.#getByIds<RawArtwork>('/artworks', ids, fields, ctx);
+    const batch = await this.#getByIds('/artworks', ids, fields, ctx);
     const iiifUrl = iiifBase(batch.envelope);
     return {
       entries: batch.found.map((raw) => ({
@@ -469,6 +497,7 @@ export class AicService {
       '/sounds/search',
       ids,
       MEDIA_FIELDS,
+      StringIdListingSchema,
       toRelatedMedia,
       ctx,
     );
@@ -485,6 +514,7 @@ export class AicService {
       '/sections/search',
       ids,
       PUBLICATION_SECTION_FIELDS,
+      IntIdListingSchema,
       toPublicationSection,
       ctx,
     );
@@ -497,6 +527,7 @@ export class AicService {
       '/texts/search',
       ids,
       MEDIA_FIELDS,
+      StringIdListingSchema,
       toRelatedMedia,
       ctx,
     );
@@ -520,17 +551,23 @@ export class AicService {
       ...pageWindow(params.page, params.limit).request,
       fields: AGENT_FIELDS,
     };
-    const envelope = await this.#search<RawAgent>('/agents/search', body, TTL_MS.search, ctx);
+    const envelope = await this.#search(
+      '/agents/search',
+      body,
+      PagedSearchSchema,
+      TTL_MS.search,
+      ctx,
+    );
     return {
-      agents: records(envelope).map(toAgent),
+      agents: envelope.data.map(toAgent),
       license_text: licenseText(envelope),
-      total: totalOf(envelope),
+      total: envelope.pagination.total,
     };
   }
 
   /** Agents by id, in request order; unknown ids are listed as missing. */
   async getAgents(ids: readonly number[], ctx: Context): Promise<AgentBatchResult> {
-    const batch = await this.#getByIds<RawAgent>('/agents', ids, AGENT_FIELDS, ctx);
+    const batch = await this.#getByIds('/agents', ids, AGENT_FIELDS, ctx);
     return {
       agents: batch.found.map(toAgent),
       license_text: licenseText(batch.envelope),
@@ -565,17 +602,22 @@ export class AicService {
         },
       },
     };
-    const envelope = await this.#search<RawArtwork>('/artworks/search', body, TTL_MS.search, ctx);
+    const envelope = await this.#search(
+      '/artworks/search',
+      body,
+      ArtistWorkStatsSchema,
+      TTL_MS.search,
+      ctx,
+    );
     const stats = new Map<number, ArtistWorkStats>(
       ids.map((id) => [id, { artwork_count: 0, sample_works: [] }]),
     );
-    for (const bucket of envelope.aggregations?.by_artist?.buckets ?? []) {
+    for (const bucket of envelope.aggregations.by_artist.buckets) {
       const id = Number(bucket.key);
       if (!stats.has(id)) continue;
-      const hits = (bucket.works as RawTopHits<Partial<RawArtwork>> | undefined)?.hits?.hits ?? [];
       stats.set(id, {
         artwork_count: bucket.doc_count,
-        sample_works: hits.flatMap(({ _source }) => toSampleWork(_source)),
+        sample_works: bucket.works.hits.hits.flatMap(({ _source }) => toSampleWork(_source)),
       });
     }
     return stats;
@@ -608,18 +650,19 @@ export class AicService {
       ...pageWindow(params.page, params.limit).request,
       fields: exhibitionFields(includeTitles),
     };
-    const envelope = await this.#search<RawExhibition>(
+    const envelope = await this.#search(
       '/exhibitions/search',
       body,
+      PagedSearchSchema,
       TTL_MS.search,
       ctx,
     );
     const iiifUrl = iiifBase(envelope);
     return {
-      exhibitions: records(envelope).map((raw) => toExhibition(raw, iiifUrl, includeTitles)),
+      exhibitions: envelope.data.map((raw) => toExhibition(raw, iiifUrl, includeTitles)),
       license_text: licenseText(envelope),
       sort_applied: sortApplied,
-      total: totalOf(envelope),
+      total: envelope.pagination.total,
     };
   }
 
@@ -634,20 +677,26 @@ export class AicService {
       ...pageWindow(params.page, params.limit).request,
       fields: MOBILE_SOUND_FIELDS,
     };
-    const envelope = await this.#search<RawMobileSound>(
+    const envelope = await this.#search(
       '/mobile-sounds/search',
       body,
+      PagedSearchSchema,
       TTL_MS.search,
       ctx,
     );
     return {
       license_text: licenseText(envelope),
-      stops: records(envelope).map(toAudioGuideStop),
-      total: totalOf(envelope),
+      stops: envelope.data.map(toAudioGuideStop),
+      total: envelope.pagination.total,
     };
   }
 
-  /** Values of one artwork keyword field with artwork counts, most common first. */
+  /**
+   * Every value of one artwork keyword field, up to `VOCABULARY_MAX`, with artwork counts: most
+   * common first, tied counts by value. One request serves every page a caller slices from the
+   * list, since the size never varies and the cache keys on the field, include, and public-domain
+   * filter.
+   */
   async aggregate(
     field: (typeof VOCABULARY_FIELDS)[keyof typeof VOCABULARY_FIELDS],
     options: AggregateOptions,
@@ -662,26 +711,27 @@ export class AicService {
         v: {
           terms: {
             field,
-            size: options.size,
+            size: VOCABULARY_MAX,
             ...(options.include ? { include: options.include } : {}),
           },
         },
       },
     };
-    const envelope = await this.#search<RawArtwork>(
+    const envelope = await this.#search(
       '/artworks/search',
       body,
+      VocabularySchema,
       TTL_MS.vocabulary,
       ctx,
     );
-    const aggregation: RawAggregation | undefined = envelope.aggregations?.v;
+    const aggregation = envelope.aggregations.v;
     return {
-      buckets: (aggregation?.buckets ?? []).map((bucket) => ({
+      buckets: aggregation.buckets.map((bucket) => ({
         key: String(bucket.key),
         doc_count: bucket.doc_count,
       })),
       license_text: licenseText(envelope),
-      sum_other_doc_count: aggregation?.sum_other_doc_count ?? 0,
+      sum_other_doc_count: aggregation.sum_other_doc_count,
     };
   }
 
@@ -698,14 +748,18 @@ export class AicService {
   #search<T>(
     path: string,
     body: Record<string, unknown>,
+    schema: z.ZodType<T>,
     ttlMs: number,
     ctx: Context,
     limits: Partial<TimeLimits> = {},
-  ): Promise<RawEnvelope<T>> {
+  ): Promise<T> {
     const json = JSON.stringify(body, (_key, value: unknown) =>
       typeof value === 'string' ? value.normalize('NFC') : value,
     );
-    return this.#request<T>(path, { params: json }, ttlMs, ctx, { ...limits, postBody: json });
+    return this.#request(path, { params: json }, schema, ttlMs, ctx, {
+      ...limits,
+      postBody: json,
+    });
   }
 
   /**
@@ -713,22 +767,24 @@ export class AicService {
    * which an artwork links to. `items` comes back in `ids` order, without the ids the API does not
    * have and the records `normalize` rejects.
    */
-  async #searchByIds<Id extends number | string, Raw, Item extends { id: Id }>(
+  async #searchByIds<Id extends number | string, Item extends { id: Id }>(
     path: string,
     ids: readonly Id[],
     fields: string,
-    normalize: (raw: Raw) => Item | undefined,
+    schema: z.ZodType<RawEnvelope & { data: { id: Id }[] }>,
+    normalize: (raw: { id: Id }) => Item | undefined,
     ctx: Context,
   ): Promise<{ items: Item[]; license_text: string }> {
-    const envelope = await this.#search<Raw>(
+    const envelope = await this.#search(
       path,
       { ...boolQuery([], [{ terms: { id: ids } }]), limit: ids.length, fields },
+      schema,
       TTL_MS.record,
       ctx,
       { maxWaitMs: LINKED_LOAD_MAX_WAIT_MS },
     );
     const byId = new Map<Id, Item>();
-    for (const raw of envelope.data ?? []) {
+    for (const raw of envelope.data) {
       const item = normalize(raw);
       if (item) byId.set(item.id, item);
     }
@@ -747,33 +803,35 @@ export class AicService {
    * chunk fails the call. The first chunk's envelope carries the license text
    * and IIIF base, which every chunk shares.
    */
-  async #getByIds<T extends { id: number }>(
+  async #getByIds(
     path: string,
     ids: readonly number[],
     fields: string,
     ctx: Context,
-  ): Promise<{ envelope: RawEnvelope<T>; found: T[]; missing_ids: number[] }> {
+  ): Promise<{ envelope: IntIdListing; found: IntIdListing['data']; missing_ids: number[] }> {
     const startedAt = Date.now();
     const [first, ...rest] = idChunks(ids, fields);
-    const envelope = await this.#request<T>(
+    const envelope = await this.#request(
       path,
       { ids: first.join(','), fields },
+      IntIdListingSchema,
       TTL_MS.record,
       ctx,
     );
-    const byId = new Map(records(envelope).map((raw) => [raw.id, raw]));
+    const byId = new Map(envelope.data.map((raw) => [raw.id, raw]));
     for (const chunk of rest) {
       const deadlineMs = Math.max(0, this.#retry.deadlineMs - (Date.now() - startedAt));
-      const next = await this.#request<T>(
+      const next = await this.#request(
         path,
         { ids: chunk.join(','), fields },
+        IntIdListingSchema,
         TTL_MS.record,
         ctx,
         { deadlineMs },
       );
-      for (const raw of records(next)) byId.set(raw.id, raw);
+      for (const raw of next.data) byId.set(raw.id, raw);
     }
-    const found: T[] = [];
+    const found: IntIdListing['data'] = [];
     const missingIds: number[] = [];
     for (const id of ids) {
       const raw = byId.get(id);
@@ -788,11 +846,14 @@ export class AicService {
    * search passes `postBody`, sent as `POST <path>` instead when the GET query
    * string would be too long; a later chunk of an ids listing passes
    * `deadlineMs`, what remains of the deadline its first chunk started; a load of
-   * linked records passes `maxWaitMs`.
+   * linked records passes `maxWaitMs`. Each attempt's body is parsed with
+   * `schema`, and only a body that matches it is cached. Every URL has one
+   * reader and so one schema, so a cache hit is read back without parsing again.
    */
   async #request<T>(
     path: string,
     params: Record<string, string>,
+    schema: z.ZodType<T>,
     ttlMs: number,
     ctx: Context,
     {
@@ -800,7 +861,7 @@ export class AicService {
       maxWaitMs = deadlineMs,
       postBody,
     }: Partial<TimeLimits> & { postBody?: string } = {},
-  ): Promise<RawEnvelope<T>> {
+  ): Promise<T> {
     const url = new URL(`${API_BASE_URL}${path}`);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
     const href = url.toString();
@@ -809,14 +870,15 @@ export class AicService {
     if (cached !== undefined) {
       // Process log, not ctx.log: the client would learn another caller made this request.
       logger.debug('Art Institute API cache hit', withExtra(ctx, { path }));
-      return JSON.parse(cached) as RawEnvelope<T>;
+      // `schema` accepted this text before it was cached, and schemas carry no transforms.
+      return JSON.parse(cached) as T;
     }
 
     const headers = { Accept: 'application/json', 'AIC-User-Agent': this.#userAgent };
     const limits = { deadlineMs, maxWaitMs };
     const fetched =
       postBody === undefined || queryBytes(params) <= MAX_GET_QUERY_BYTES
-        ? await this.#fetchResilient(href, { headers }, path, limits, ctx)
+        ? await this.#fetchResilient(href, { headers }, path, schema, limits, ctx)
         : await this.#fetchResilient(
             `${API_BASE_URL}${path}`,
             {
@@ -825,11 +887,12 @@ export class AicService {
               headers: { ...headers, 'Content-Type': 'application/json' },
             },
             path,
+            schema,
             limits,
             ctx,
           );
     this.#cache.set(href, fetched.text, fetched.bytes, ttlMs);
-    return fetched.body as RawEnvelope<T>;
+    return fetched.body;
   }
 
   /**
@@ -838,18 +901,20 @@ export class AicService {
    * `maxWaitMs` or what remains of the deadline) is not retried and leaves as
    * `rate_limited` so the calling tool's recovery applies.
    */
-  async #fetchResilient(
+  async #fetchResilient<T>(
     target: string,
     init: RequestInit,
     path: string,
+    schema: z.ZodType<T>,
     { deadlineMs, maxWaitMs }: TimeLimits,
     ctx: Context,
-  ): Promise<FetchedBody> {
+  ): Promise<FetchedBody<T>> {
     try {
       return await withRetry(
         (attempt) =>
           this.#pacer.run(
-            (signal) => this.#attempt(target, init, signal, attempt.remainingMs, ctx),
+            (signal) =>
+              this.#attempt(target, init, { path, schema }, signal, attempt.remainingMs, ctx),
             { signal: attempt.signal, maxWaitMs: Math.min(maxWaitMs, attempt.remainingMs) },
           ),
         {
@@ -876,13 +941,14 @@ export class AicService {
   }
 
   /** One paced attempt: fetch, read the body under the byte ceiling, classify. */
-  async #attempt(
+  async #attempt<T>(
     target: string,
     init: RequestInit,
+    expected: ExpectedBody<T>,
     signal: AbortSignal,
     remainingMs: number,
     ctx: Context,
-  ): Promise<FetchedBody> {
+  ): Promise<FetchedBody<T>> {
     const timeoutMs = Math.max(0, Math.min(ATTEMPT_TIMEOUT_MS, remainingMs));
     const timer = new AbortController();
     const handle = setTimeout(() => timer.abort(), timeoutMs);
@@ -893,7 +959,7 @@ export class AicService {
         signal: AbortSignal.any([signal, timer.signal]),
       });
       const read = await readBounded(response, MAX_BODY_BYTES);
-      return classify(response, read, ctx);
+      return classify(response, read, expected, ctx);
     } catch (error) {
       if (error instanceof McpError) throw error;
       // Caller cancellation or the retry deadline: withRetry owns that classification.
@@ -1002,13 +1068,16 @@ function retryAfterOf(response: Response): { retryAfter?: number | string } {
 
 /**
  * Classifies a response by status and body, never by `content-type` (the search
- * backend's 400 is plain text served as `application/json`).
+ * backend's 400 is plain text served as `application/json`). A 2xx body must
+ * match the reader's schema; one that does not is unreadable, like non-JSON,
+ * so the retry loop tries again and nothing is cached.
  */
-function classify(
+function classify<T>(
   response: Response,
   read: { bytes: number; text: string } | undefined,
+  { path, schema }: ExpectedBody<T>,
   ctx: Context,
-): FetchedBody {
+): FetchedBody<T> {
   const { status } = response;
   // The API's routes never redirect, so one is not followed and not retried; Location stays off the wire.
   if (status >= 300 && status < 400) {
@@ -1026,13 +1095,23 @@ function classify(
   const body = parseJson(read.text);
 
   if (status >= 200 && status < 300) {
-    if (!isRecord(body) || !Array.isArray(body.data)) {
+    const parsed = schema.safeParse(body);
+    if (!parsed.success) {
+      // Which upstream fields failed is for operators: the caller's message stays fixed.
+      logger.debug(
+        'Art Institute API response did not match its schema',
+        withExtra(ctx, {
+          path,
+          status,
+          issues: parsed.error.issues.map((issue) => `${issue.path.join('.')}: ${issue.message}`),
+        }),
+      );
       throw serviceUnavailable(
         `The Art Institute API sent an unreadable response (HTTP ${status}, not the expected JSON envelope).`,
         { status },
       );
     }
-    return { body: body as RawEnvelope<unknown>, bytes: read.bytes, text: read.text };
+    return { body: parsed.data, bytes: read.bytes, text: read.text };
   }
 
   if (status === 429) {
@@ -1092,8 +1171,9 @@ function rankingParam(query: string | undefined): { q?: string } {
 
 /**
  * The `simple_query_string` must clause. Over every field (no `fields`) it
- * sends the query without its stop words, which the keyword fields would hold
- * as required terms; named text fields drop them on their own, so a query
+ * sends the query without its stop words and lone punctuation or symbol words
+ * (`withoutStopWords`), which the keyword fields would hold as required terms
+ * no record carries; named text fields drop both on their own, so a query
  * with `fields` goes as typed.
  */
 function simpleQuery(query: string, fields?: readonly string[]): Record<string, unknown> {
@@ -1158,12 +1238,24 @@ function fieldSortClauses(sort: Exclude<ArtworkSort, 'relevance'>): {
 /** The record carries provenance text: every record that has the field holds text (Design Decision 47). */
 const HAS_PROVENANCE = { exists: { field: 'provenance_text' } };
 const HAS_FISCAL_YEAR = { exists: { field: 'fiscal_year' } };
+/**
+ * A primary image, an alternate image, or both: some works carry only alternates
+ * (Design Decision 26). A bool holding only `should` clauses needs one to match.
+ */
+const HAS_IMAGE = {
+  bool: { should: [{ exists: { field: 'image_id' } }, { exists: { field: 'alt_image_ids' } }] },
+};
+/** At least one linked `/sounds` recording. */
+const HAS_SOUND = { exists: { field: 'sound_ids' } };
 
 /** Required clauses only. Missing fields are handled in must_not. */
 function artworkFilters(params: ArtworkSearchParams): unknown[] {
   const filter: unknown[] = [];
   if (params.artist) {
-    filter.push({ match: { artist_titles: { query: params.artist, operator: 'and' } } });
+    // The index ignores only a trailing stop word in artist_titles (`the Monet` matches nothing).
+    filter.push({
+      match: { artist_titles: { query: withoutStopWords(params.artist), operator: 'and' } },
+    });
   }
   if (params.artist_id !== undefined) filter.push({ term: { artist_ids: params.artist_id } });
   for (const name of VOCABULARY_FILTERS) {
@@ -1191,7 +1283,8 @@ function artworkFilters(params: ArtworkSearchParams): unknown[] {
   if (params.acquisition_year === 'recorded') filter.push(HAS_FISCAL_YEAR);
   if (params.public_domain_only) filter.push({ term: { is_public_domain: true } });
   if (params.on_view_only) filter.push({ term: { is_on_view: true } });
-  if (params.has_image) filter.push({ exists: { field: 'image_id' } });
+  if (params.has_image) filter.push(HAS_IMAGE);
+  if (params.has_sound) filter.push(HAS_SOUND);
   return filter;
 }
 
@@ -1275,22 +1368,12 @@ function runStartsBy(date: string): unknown {
 
 // --- Envelope readers ----------------------------------------------------------
 
-/** Records with a usable integer id; anything else in `data` is skipped. */
-function records<T extends { id: unknown }>(envelope: RawEnvelope<T>): T[] {
-  return (envelope.data ?? []).filter((raw): raw is T => isRecord(raw) && Number.isInteger(raw.id));
+function licenseText(envelope: RawEnvelope): string {
+  return nonEmpty(isRecord(envelope.info) ? envelope.info.license_text : undefined) ?? '';
 }
 
-function totalOf(envelope: RawEnvelope<unknown>): number {
-  const total = envelope.pagination?.total;
-  return typeof total === 'number' && Number.isFinite(total) ? total : (envelope.data?.length ?? 0);
-}
-
-function licenseText(envelope: RawEnvelope<unknown>): string {
-  return nonEmpty(envelope.info?.license_text) ?? '';
-}
-
-function iiifBase(envelope: RawEnvelope<unknown>): string {
-  return iiifBaseUrl(envelope.config?.iiif_url);
+function iiifBase(envelope: RawEnvelope): string {
+  return iiifBaseUrl(isRecord(envelope.config) ? envelope.config.iiif_url : undefined);
 }
 
 // --- Normalization -------------------------------------------------------------
@@ -1330,12 +1413,7 @@ function toArtworkDetail(raw: RawArtwork, iiifUrl: string): ArtworkDetail {
     const imageId = iiifImageId(value);
     return imageId === undefined
       ? []
-      : [
-          {
-            url: iiifImageUrl(iiifUrl, imageId, 843),
-            iiif_info_url: iiifInfoUrl(iiifUrl, imageId),
-          },
-        ];
+      : [iiifImageLinks(iiifUrl, imageId, summary.is_public_domain)];
   });
   return {
     ...summary,
@@ -1369,8 +1447,8 @@ function toArtworkDetail(raw: RawArtwork, iiifUrl: string): ArtworkDetail {
 }
 
 function toRelatedMedia(raw: RawMediaAsset): RelatedMedia | undefined {
-  const url = httpUrl(raw?.content);
-  if (typeof raw?.id !== 'string' || url === undefined) return;
+  const url = httpUrl(raw.content);
+  if (url === undefined) return;
   return {
     id: raw.id,
     title: htmlField(raw.title) ?? '',
@@ -1381,8 +1459,8 @@ function toRelatedMedia(raw: RawMediaAsset): RelatedMedia | undefined {
 
 /** A section's link; a section without a web page has nothing to link to and is dropped. */
 function toPublicationSection(raw: RawSection): PublicationSection | undefined {
-  const webUrl = httpUrl(raw?.web_url);
-  if (!Number.isSafeInteger(raw?.id) || webUrl === undefined) return;
+  const webUrl = httpUrl(raw.web_url);
+  if (webUrl === undefined) return;
   return {
     id: raw.id,
     title: htmlField(raw.title) ?? '',
@@ -1411,8 +1489,9 @@ function toAgent(raw: RawAgent): Agent {
   };
 }
 
-function toSampleWork(source: Partial<RawArtwork> | undefined): SampleWork[] {
-  if (!source || !Number.isInteger(source.id)) return [];
+/** A top hit's `_source`, read defensively: one without an integer id is no sample. */
+function toSampleWork(source: unknown): SampleWork[] {
+  if (!isRecord(source) || !Number.isInteger(source.id)) return [];
   return [
     {
       id: source.id as number,
@@ -1463,19 +1542,25 @@ function toAudioGuideStop(raw: RawMobileSound): AudioGuideStop {
   };
 }
 
+/**
+ * Counts for each requested facet. The response schema requires each requested
+ * facet's aggregation; its type cannot name which those are, so each is read
+ * as possibly absent, and an absent one is left out rather than read as empty.
+ */
 function parseFacets(
-  aggregations: Record<string, RawAggregation> | undefined,
+  aggregations: FacetAggregations | undefined,
   facets: readonly FacetName[],
 ): ArtworkFacets {
   const out: ArtworkFacets = {};
   for (const name of facets) {
-    const buckets = aggregations?.[name]?.buckets ?? [];
     if (name === 'artist') {
-      out.artist = buckets.map((bucket) => {
-        const source = (bucket.label as RawTopHits<RawArtistFacetHit> | undefined)?.hits?.hits?.[0]
-          ?._source;
-        const ids = source?.artist_ids;
-        const titles = source?.artist_titles;
+      const artist = aggregations?.artist;
+      if (!artist) continue;
+      out.artist = artist.buckets.map((bucket) => {
+        // Parallel raw credit arrays: validated only after finding the bucket's source index.
+        const source = bucket.label.hits.hits[0]?._source;
+        const ids = isRecord(source) ? source.artist_ids : undefined;
+        const titles = isRecord(source) ? source.artist_titles : undefined;
         const index = Array.isArray(ids) ? ids.indexOf(Number(bucket.key)) : -1;
         const label =
           Array.isArray(ids) && Array.isArray(titles) && ids.length === titles.length && index >= 0
@@ -1488,7 +1573,12 @@ function parseFacets(
         };
       });
     } else {
-      out[name] = buckets.map((bucket) => ({ value: String(bucket.key), count: bucket.doc_count }));
+      const aggregation = aggregations?.[name];
+      if (!aggregation) continue;
+      out[name] = aggregation.buckets.map((bucket) => ({
+        value: String(bucket.key),
+        count: bucket.doc_count,
+      }));
     }
   }
   return out;

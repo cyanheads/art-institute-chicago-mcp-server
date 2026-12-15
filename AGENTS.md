@@ -17,9 +17,9 @@ The server wraps the Art Institute of Chicago public API (`https://api.artic.edu
 
 - **One service, one host.** `AicService` (`src/services/aic/aic-service.ts`) makes every upstream call: a process-wide pacer (`AIC_REQUESTS_PER_MINUTE`, default 50, under the published 60/min anonymous limit), `withRetry` inside a 20 s deadline per request, an in-process LRU cache keyed by request URL, a 5 MiB body ceiling, and the `AIC-User-Agent` header built from `AIC_CONTACT`. Image URLs are constructed in `aic-text.ts`, never fetched.
 - **Request boundary.** Plain `fetch`, not `fetchWithTimeout`: the API reports paging errors as 403 JSON, search-backend rejections as 400 text, and firewall blocks as a non-JSON 403, and each maps to its own reason (`page_beyond_window`, `upstream_rejected_query`, `request_blocked`). Only a 429 is `rate_limited`. A search whose GET query string would pass 2,048 bytes, the firewall's limit, goes out as `POST <path>` with the same JSON body and is cached under its GET URL. The listing-by-ids routes stay GET: an id list whose query would pass the limit goes out as consecutive GETs that each fit, sent in turn within one request's deadline and merged in request order.
-- **Search window.** `limitInput()` accepts oversized integer limits by default. `AIC_CLAMP_LIMITS=false` advertises and enforces the served caps. These are 100 rows on every search tool (the API's page maximum, which artist ids mode shares) and 1,000 values for vocabulary. Defaults are 10 rows (audio 2, vocabulary 25). The caller's `limit` and `ids` are the only size control; nothing trims a response by bytes. Page calculations and upstream calls use the applied cap. A page must start inside the window, `(page − 1) × applied_limit < 1000`; the page that crosses match 1,000 sends `from` with the rows left and returns them (`pageWindow()`). Clamping, continuation, and a shortened page are disclosed on both surfaces.
+- **Search window.** `limitInput()` accepts oversized integer limits by default. `AIC_CLAMP_LIMITS=false` advertises and enforces the served caps. These are 100 rows on every search tool (the API's page maximum, which artist ids mode shares) and 10,000 values for vocabulary (`VOCABULARY_MAX`, the size of the one aggregation it sends; its pages are slices continued by `offset`). Defaults are 10 rows (audio 2, vocabulary 25). The caller's `limit` and `ids` are the only size control; nothing trims a response by bytes. Page calculations and upstream calls use the applied cap. A page must start inside the window, `(page − 1) × applied_limit < 1000`; the page that crosses match 1,000 sends `from` with the rows left and returns them (`pageWindow()`). Clamping, continuation, and a shortened page are disclosed on both surfaces.
 - **Licensing is per surface.** Artwork metadata, agents, exhibitions, vocabulary terms, and `/sounds` and `/texts` assets are CC0; artwork `description` is CC BY 4.0 (`description_attribution`); images are reusable only when `is_public_domain`; audio-guide content (`license_text` plus `source_citation`) and publication sections (`publication_license_text` plus `publication_citation`) are for noncommercial educational and personal use. An output that returns licensed text carries its terms.
-- **Upstream text is data.** HTML, including requested exhibition/publication histories, becomes plain text once at the service boundary. Preserve blank-line paragraphs, exact entity case, table boundaries, and safe HTTP(S) citations as plain text, an anchor path (`/artists/1`) resolved on `https://www.artic.edu`; decode href entities once and omit unsafe destinations. A literal `<scheme://…>` span is a URL, not a tag: it renders `(url)` through the same screen. Record `provenance`, `on_loan`, and `inscriptions` convert too (inscriptions keep single newlines). Upstream URLs also pass `httpUrl()`, the IIIF base `iiifBaseUrl()`, and image ids `iiifImageId()`. In `format()`, free text goes through `quoteBlock()`, inline slots through `inlineSafe()`, and URLs through `printableUrl()`; `structuredContent` keeps normalized strings without rendering escapes.
+- **Upstream text is data.** HTML, including requested exhibition/publication histories, becomes plain text once at the service boundary. Preserve blank-line paragraphs, exact entity case, table boundaries, and safe HTTP(S) citations as plain text, an anchor path (`/artists/1`) resolved on `https://www.artic.edu`; decode href entities once and omit unsafe destinations. A literal `<scheme://…>` span is a URL, not a tag: it renders `(url)` through the same screen. Record `provenance`, `on_loan`, and `inscriptions` convert too (inscriptions keep single newlines). Upstream URLs also pass `httpUrl()`, the IIIF base `iiifBaseUrl()`, and image ids `iiifImageId()`. In `format()`, free text goes through `quoteBlock()`, list-item slots through `inlineSafe()`, which keeps line breaks, and URLs through `printableUrl()`; headings, titles, and slots whose authored text touches the value's end use `inlineSafe(inlineText(...))`, which flattens each break to one space; `structuredContent` keeps normalized strings without rendering escapes.
 - **Relationship and authority ids.** Exhibition `artworks` preserves museum order and carries ids by default. Only request `artwork_titles` when `include_artwork_titles` is true. Pair by raw index before filtering ids, and only when both arrays have equal length. Exhibition `artwork_id`/`artist_id` filters AND exact recorded links with text/date conditions; missing links do not establish historical exclusion. Artist `ulan_id` is an optional Getty authority identifier, never a museum relationship id. Artist facets aggregate every `artist_ids` credit and pair labels by raw source index before validation.
 - **Secondary calls degrade.** When a secondary request fails in `artic_get_artworks` (sound recordings, publication sections, text documents: loaded concurrently, each degrading alone) or `artic_search_artists` (artwork counts), the primary records return with a notice. Cancellation still rethrows.
 
@@ -65,19 +65,17 @@ Abridged from `src/mcp-server/tools/definitions/lookup-vocabulary.tool.ts`:
 ```ts
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { getAicService } from '@/services/aic/aic-service.js';
+import { getAicService, VOCABULARY_MAX } from '@/services/aic/aic-service.js';
 import {
   blankAsUnset,
   booleanInput,
   containsPattern,
   inlineSafe,
+  numberInput,
   VOCABULARY_FIELDS,
   VOCABULARY_FILTERS,
 } from '@/services/aic/aic-text.js';
-import { clampNotice, limitInput } from '../result-limit.js';
-
-/** Maximum terms aggregation size served in one call. */
-const LIMIT_MAX = 1000;
+import { clampNotice, limitInput, wholeNumber } from '../result-limit.js';
 
 export const lookupVocabulary = tool('artic_lookup_vocabulary', {
   title: 'Look up collection vocabulary',
@@ -88,18 +86,20 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
     // Every optional input is wrapped: a form client's "" becomes unset, or the default; numberInput and booleanInput also read "5" and "true".
     contains: blankAsUnset(z.string().trim().max(60).optional()).describe('Case- and accent-insensitive substring …'),
     public_domain_only: booleanInput(z.boolean().default(false)).describe('Count only public-domain artworks.'),
-    limit: limitInput(25, 1, LIMIT_MAX).describe('Requested values, most common first. At most 1,000 are returned. Narrow with contains for more specific values.'),
+    limit: limitInput(25, 1, VOCABULARY_MAX).describe('Requested values, most common first. At most 10,000 are returned.'),
+    offset: numberInput(wholeNumber(0).meta({ type: 'integer' }).default(0)).describe('Values to skip, counted from the most common in the list that vocabulary, contains, and public_domain_only select. Pass next_offset back with those three unchanged to continue; limit may differ between pages.'),
   }),
   output: z.object({
     vocabulary: z.enum(VOCABULARY_FILTERS).describe('The vocabulary listed.'),
     filter_param: z.enum(VOCABULARY_FILTERS).describe('The artic_search_artworks parameter that accepts these values as listed.'),
-    values: z.array(/* { value, artwork_count } */).describe('Values, most common first.'),
+    values: z.array(/* { value, artwork_count } */).describe('Values on this page, most common first.'),
+    next_offset: z.number().optional().describe('Offset that continues this list after this page; absent when no value follows it.'),
   }),
   enrichment: {
-    truncated: z.boolean().describe('True when more values exist beyond the limit.'),
+    truncated: z.boolean().describe('True when more values exist after this page, at next_offset or beyond the 10,000 values one list holds.'),
     shown: z.number().describe('Values returned.'),
     cap: z.number().describe('The limit applied.'),
-    notice: z.string().optional().describe('Guidance when no value matched or the list was capped.'),
+    notice: z.string().optional().describe('Guidance when no value matched, more values follow, the offset is past the last value, or the limit was reduced.'),
   },
   errors: [
     // rate_limited and upstream_rejected_query are declared inline the same way
@@ -114,27 +114,37 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
   ],
 
   async handler(input, ctx) {
-    const cap = Math.min(input.limit, LIMIT_MAX);
+    const cap = Math.min(input.limit, VOCABULARY_MAX);
     ctx.enrich({ truncated: false, shown: 0, cap });
+    // One aggregation of up to VOCABULARY_MAX values serves every page; each page is a slice of it.
     const result = await getAicService().aggregate(
       VOCABULARY_FIELDS[input.vocabulary],
       {
-        size: cap,
         include: input.contains ? containsPattern(input.contains) : undefined,
         public_domain_only: input.public_domain_only,
       },
       ctx,
     );
-    const values = result.buckets.map((b) => ({ value: b.key, artwork_count: b.doc_count }));
+    const values = result.buckets
+      .slice(input.offset, input.offset + cap)
+      .map((b) => ({ value: b.key, artwork_count: b.doc_count }));
+    const end = input.offset + values.length;
+    const nextOffset = end < result.buckets.length ? end : undefined;
+    // Values past VOCABULARY_MAX exist upstream but no offset reaches them.
+    const incomplete = result.sum_other_doc_count > 0;
     const fragments = clampNotice(ctx, lookupVocabulary.name, input.limit, cap);
-    const truncated = result.sum_other_doc_count > 0;
-    if (truncated) {
-      fragments.push(cap === LIMIT_MAX ? 'More values exist: narrow with contains.' : 'More values exist: raise limit (up to 1,000) or narrow with contains.');
+    if (nextOffset !== undefined) {
+      fragments.push(`More values: call again with offset ${nextOffset}, or raise limit (up to 10,000).`);
     }
-    // … append any zero-value notice
-    ctx.enrich({ shown: values.length, truncated });
+    // … append the zero-value, offset-past-the-end, and beyond-the-list notices
+    ctx.enrich({ shown: values.length, truncated: nextOffset !== undefined || incomplete });
     if (fragments.length) ctx.enrich.notice(fragments.join(' '));
-    return { vocabulary: input.vocabulary, filter_param: input.vocabulary, values };
+    return {
+      vocabulary: input.vocabulary,
+      filter_param: input.vocabulary,
+      values,
+      ...(nextOffset !== undefined ? { next_offset: nextOffset } : {}),
+    };
   },
 
   // format() is the content[] twin of structuredContent: every output field appears,
@@ -144,6 +154,7 @@ export const lookupVocabulary = tool('artic_lookup_vocabulary', {
     text: [
       `# ${result.vocabulary} values (${result.values.length})`,
       `Pass a value as \`${result.filter_param}\` to artic_search_artworks; case is ignored.`,
+      ...(result.next_offset !== undefined ? [`**Next offset:** ${result.next_offset}`] : []),
       ...result.values.map((v) => `- ${inlineSafe(v.value)} (${v.artwork_count} artworks)`),
     ].join('\n'),
   }],
@@ -329,7 +340,7 @@ throw new McpError(JsonRpcErrorCode.InitializationFailed, 'Connection failed', {
 
 See framework CLAUDE.md and the `api-errors` skill for the full auto-classification table, all available factories, and the contract reference.
 
-**This server's contracts.** Every tool and the resource declare `rate_limited` (`RateLimited`, retryable), `request_blocked` (`Forbidden`), and `upstream_rejected_query` (`InternalError`) inline with `thrownBy: 'service'`; `code` and `when` match across definitions, and each `recovery` names that tool's own levers. Caller-input reasons (`page_beyond_window`, `invalid_year_range`, `conflicting_acquisition_year`, `invalid_date_range`, `query_or_ids_required`, `query_and_ids_conflict`) are `ValidationError` with `severity: 'notice'`. Upstream 5xx, timeouts, and unreadable bodies bubble as baseline `ServiceUnavailable` / `Timeout`. `docs/design.md` § Request boundary maps each upstream response to its reason.
+**This server's contracts.** Every tool and the resource declare `rate_limited` (`RateLimited`, retryable), `request_blocked` (`Forbidden`), and `upstream_rejected_query` (`InternalError`) inline with `thrownBy: 'service'`; `code` and `when` match across definitions, and each `recovery` names that tool's own levers. Caller-input reasons (`page_beyond_window`, `invalid_year_range`, `conflicting_acquisition_year`, `invalid_date_range`, `query_or_ids_required`, `query_and_ids_conflict`, `query_without_terms`) are `ValidationError` with `severity: 'notice'`. Upstream 5xx, timeouts, and unreadable bodies bubble as baseline `ServiceUnavailable` / `Timeout`. `docs/design.md` § Request boundary maps each upstream response to its reason.
 
 ---
 
@@ -548,7 +559,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 - [ ] If wrapping external API: tests include at least one sparse payload case with omitted upstream fields
 - [ ] Registered in `createApp()` arrays (directly or via barrel exports)
 - [ ] Optional inputs use `blankAsUnset()`, or `numberInput()` / `booleanInput()` for a number or boolean; ID lists use `idListInput()` with raw ceilings (1,000 entries, 100,000 comma-string characters) before blank dropping and ordered deduplication. Other arrays retain `listInput()` with a `.max()` cap
-- [ ] Upstream strings in `format()` pass through `inlineSafe()` (inline slots), `quoteBlock()` (free text), or `printableUrl()` (URLs); `structuredContent` keeps them as received
+- [ ] Upstream strings in `format()` pass through `inlineSafe()` (list-item slots, line breaks kept; `inlineSafe(inlineText(...))` for headings, titles, and slots whose authored text touches the value's end), `quoteBlock()` (free text), or `printableUrl()` (URLs); `structuredContent` keeps them as received
 - [ ] Every definition that calls the service declares `rate_limited`, `request_blocked`, and `upstream_rejected_query` (`thrownBy: 'service'`), each `recovery` naming that tool's own levers
 - [ ] Licensed text carries its terms: `license_text` on every artwork, artist, exhibition, and audio-guide result, `description_attribution` with description text, `source_citation` with audio-guide content, `publication_license_text` and `publication_citation` with publication sections
 - [ ] A new or renamed tool is reflected in the `createApp()` `instructions` (under 2,048 characters), the README, and `docs/design.md`

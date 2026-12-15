@@ -279,14 +279,29 @@ describe('artic://artworks/{id} read', () => {
     expect(artwork.image).not.toHaveProperty('url_large');
   });
 
-  it('keeps alternate images and constructs their URLs', async () => {
+  it('keeps alternate images and constructs their URLs, the large one for public domain', async () => {
     serve([artworkRecord(9, { alt_image_ids: [ALT_IMAGE_ID] })]);
     expect((await read('9')).artwork.alt_images).toEqual([
+      {
+        url: `${IIIF_URL}/${ALT_IMAGE_ID}/full/843,/0/default.jpg`,
+        url_large: `${IIIF_URL}/${ALT_IMAGE_ID}/full/1686,/0/default.jpg`,
+        iiif_info_url: `${IIIF_URL}/${ALT_IMAGE_ID}/info.json`,
+      },
+    ]);
+  });
+
+  it('gives an in-copyright work with alternates only the display URLs and no image', async () => {
+    serve([
+      artworkRecord(10, { is_public_domain: false, image_id: null, alt_image_ids: [ALT_IMAGE_ID] }),
+    ]);
+    const { artwork } = await read('10');
+    expect(artwork.alt_images).toEqual([
       {
         url: `${IIIF_URL}/${ALT_IMAGE_ID}/full/843,/0/default.jpg`,
         iiif_info_url: `${IIIF_URL}/${ALT_IMAGE_ID}/info.json`,
       },
     ]);
+    expect(artwork).not.toHaveProperty('image');
   });
 
   it('survives a record that carries nothing but an id', async () => {
@@ -373,9 +388,11 @@ describe('artic://artworks/{id} unknown id', () => {
     expect(paths(fetchFake)).toEqual(['/artworks']);
   });
 
-  it('ignores a record whose id is missing or not an integer', async () => {
-    serve([{ title: 'no id' }, { id: 'x' }, null]);
-    expect((await readError('7')).data?.reason).toBe('artwork_not_found');
+  it('fails a listing whose record has no integer id as unreadable, not as artwork_not_found', async () => {
+    serve([{ title: 'no id' }]);
+    const error = await readError('7');
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data?.reason).not.toBe('artwork_not_found');
   });
 });
 

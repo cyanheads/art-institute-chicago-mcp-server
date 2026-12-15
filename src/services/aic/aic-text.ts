@@ -3,14 +3,15 @@
  * definitions: input preprocessors for form-client blanks, spelled numbers and
  * booleans, and comma lists, HTML-to-text conversion, markdown-safe rendering
  * of upstream text, upstream URL and image-id screening, constructed IIIF and
- * web URLs, search ranking text and stop-word removal, vocabulary filter routing,
+ * web URLs, search ranking text, query classification and stop-word and
+ * punctuation removal, vocabulary filter routing,
  * placeholder-year screening, and search-window paging.
  * @module services/aic/aic-text
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { escapeMarkdownInline, markdownLink } from '@cyanheads/mcp-ts-core/utils';
-import type { ArtworkImage, ImageRights, RawThumbnail } from './types.js';
+import type { AltImage, ArtworkImage, ImageRights, RawThumbnail } from './types.js';
 
 // --- Input preprocessing -----------------------------------------------------
 
@@ -483,12 +484,18 @@ export function htmlToText(html: string, sourceBreaks: 'fold' | 'keep' = 'fold')
 // --- Rendering upstream text in format() -------------------------------------
 
 /**
- * Upstream text for an inline markdown slot (heading, bold label, list item):
- * line breaks flattened to spaces, C0/C1 control, bidi control, and invisible
- * characters stripped, then escaped for literal CommonMark rendering.
+ * Upstream text for an inline markdown slot in a list item, after a bold label
+ * or not: line breaks (CR, CRLF, NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR) read
+ * as LF and kept, C0/C1 control, bidi control, and invisible characters
+ * stripped, then escaped for literal CommonMark rendering. The encoder writes
+ * each break as a hard break and escapes block markers at each line start, so
+ * the value's lines stay inside its item. A slot a line break would end, such
+ * as a heading, flattens first with `inlineSafe(inlineText(text))`, as does one
+ * whose authored text touches the value's end, such as `(type)`: a `)` after a
+ * last line of digits opens an ordered list.
  */
 export function inlineSafe(text: string): string {
-  return escapeMarkdownInline(inlineText(text));
+  return escapeMarkdownInline(text.replace(LINE_BREAKS, '\n').replace(UNSAFE_BLOCK, ''));
 }
 
 /** One line of text with display controls removed, before Markdown rendering. */
@@ -582,9 +589,25 @@ export function iiifInfoUrl(iiifUrl: string, imageId: string): string {
 }
 
 /**
- * The primary image of an artwork: the 843px display URL for any image, the
- * 1686px URL only for public-domain works (in-copyright requests redirect),
- * and the reuse status. The base64 `lqip` thumbnail is never carried.
+ * The constructed URLs of one image: the 843px display URL for any image, the
+ * 1686px URL only for public-domain works (in-copyright requests redirect), and
+ * the IIIF `info.json`.
+ */
+export function iiifImageLinks(
+  iiifUrl: string,
+  imageId: string,
+  isPublicDomain: boolean,
+): AltImage {
+  return {
+    url: iiifImageUrl(iiifUrl, imageId, 843),
+    ...(isPublicDomain && { url_large: iiifImageUrl(iiifUrl, imageId, 1686) }),
+    iiif_info_url: iiifInfoUrl(iiifUrl, imageId),
+  };
+}
+
+/**
+ * The primary image of an artwork: its image links and the reuse status. The
+ * base64 `lqip` thumbnail is never carried.
  */
 export function buildImage(
   iiifUrl: string,
@@ -598,9 +621,7 @@ export function buildImage(
   const width = finiteNumber(thumbnail?.width);
   const height = finiteNumber(thumbnail?.height);
   return {
-    url: iiifImageUrl(iiifUrl, imageId, 843),
-    ...(isPublicDomain && { url_large: iiifImageUrl(iiifUrl, imageId, 1686) }),
-    iiif_info_url: iiifInfoUrl(iiifUrl, imageId),
+    ...iiifImageLinks(iiifUrl, imageId, isPublicDomain),
     ...(altText !== undefined && { alt_text: altText }),
     ...(width !== undefined && { width }),
     ...(height !== undefined && { height }),
@@ -688,28 +709,59 @@ const isStopWord = (token: string) =>
 
 const isQueryWhitespace = (token: string | undefined) => /^[ \t\n\r]/.test(token ?? '');
 
-/** A word made only of `simple_query_string` operator characters, which names no term. */
-const isOperatorOnly = (token: string) => /^[+|\-()*~]+$/.test(token);
+/**
+ * A letter, a number, or a symbol such as `©`, `★`, or an emoji. The index keeps
+ * some symbols as tokens (`★` finds the work whose text holds it) and drops
+ * others (`☆` finds nothing), and no Unicode class separates the two, so every
+ * symbol counts as a term. Punctuation and currency and math signs (`&`, `$`,
+ * `×`) do not.
+ */
+const TERM_CHARACTER = /[\p{L}\p{N}\p{So}\p{Extended_Pictographic}]/u;
+
+/** A word made only of `simple_query_string` syntax: AND, NOT, OR, and grouping. */
+const SYNTAX_WORD = /^[+|\-()]+$/;
 
 /**
- * The query an every-field must clause sends. The index drops English stop
- * words from its analyzed text fields, but its keyword and numeric fields keep
- * each as an exact term almost no record holds (8 works are titled one, such as
- * `A`), so a stop word left in the clause empties the search. Each word
- * outside a quoted phrase that is a stop word, ignoring case, trailing
- * `,;:.!?`, and a trailing `'s` or `’s`, is left out with the whitespace after
- * it (or, at the end, before it). Phrases and words
- * carrying an operator (`-the`, `the*`, `monet|the`) stay as typed; a query
- * with no stop word, or nothing else but operators (`the | a`), is returned
- * unchanged.
+ * What one `QUERY_TOKENS` token is to the search. A `term` is a word or quoted
+ * phrase holding a `TERM_CHARACTER`; `syntax` is a word made only of
+ * `+ | - ( )`; every other word or phrase is `noise`: punctuation, symbols such
+ * as `&`, `/`, `—`, `×`, a lone combining mark, `""`, and the `*` and `~` forms
+ * (`*`, `-*`, `*~`). Beside a term, a noise word can only empty an AND search.
  */
-export function withoutStopWords(query: string): string {
-  const tokens = query.match(QUERY_TOKENS) ?? [];
+function queryTokenKind(token: string): 'space' | 'term' | 'syntax' | 'noise' {
+  if (isQueryWhitespace(token)) return 'space';
+  if (TERM_CHARACTER.test(token)) return 'term';
+  return SYNTAX_WORD.test(token) ? 'syntax' : 'noise';
+}
+
+const isTerm = (token: string) => queryTokenKind(token) === 'term';
+
+/** A noise word outside a quoted phrase; phrases always stay as typed. */
+const isNoiseWord = (token: string) => !token.startsWith('"') && queryTokenKind(token) === 'noise';
+
+/**
+ * What a search query gives text search to match: `terms` when a word or quoted
+ * phrase holds a letter, number, or symbol (`TERM_CHARACTER`); `match_all` when the
+ * query is exactly `*`, which matches every record; `no_terms` otherwise. A
+ * query with no term matches nothing, every record (`-*`), or an unrelated
+ * subset (`*~`).
+ */
+export function classifyQuery(query: string): 'terms' | 'match_all' | 'no_terms' {
+  const words = (query.match(QUERY_TOKENS) ?? []).filter((token) => !isQueryWhitespace(token));
+  if (words.length === 1 && words[0] === '*') return 'match_all';
+  return words.some(isTerm) ? 'terms' : 'no_terms';
+}
+
+/**
+ * `tokens` without each token `drop` selects, each with the whitespace after it
+ * (or, at the end, before it), when a term remains; else `tokens` as given.
+ */
+function leaveOut(tokens: string[], drop: (token: string) => boolean): string[] {
   const kept: string[] = [];
   let dropped = false;
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index] ?? '';
-    if (!isStopWord(token)) {
+    if (!drop(token)) {
       kept.push(token);
       continue;
     }
@@ -717,8 +769,26 @@ export function withoutStopWords(query: string): string {
     if (isQueryWhitespace(tokens[index + 1])) index++;
     else if (isQueryWhitespace(kept.at(-1))) kept.pop();
   }
-  const hasTerm = kept.some((token) => !isQueryWhitespace(token) && !isOperatorOnly(token));
-  return dropped && hasTerm ? kept.join('') : query;
+  return dropped && kept.some(isTerm) ? kept : tokens;
+}
+
+/**
+ * The query an every-field must clause sends. The index's analyzed text fields
+ * drop English stop words and punctuation, but its keyword and numeric fields
+ * searched beside them keep each as an exact term almost no record holds (8
+ * works are titled one stop word, such as `A`, and `&` alone matches none), so
+ * either left in the AND clause empties the search. First each noise word
+ * outside a quoted phrase (`&`, `/`, `—`, `-*`; see `queryTokenKind`) is left
+ * out, then each word that is a stop word, ignoring case, trailing `,;:.!?`, and a
+ * trailing `'s` or `’s`; each goes with the whitespace after it (or, at the
+ * end, before it), and each step applies only when a term remains. Phrases,
+ * syntax words, and words carrying an operator (`-the`, `the*`, `monet|the`)
+ * stay as typed, so a query of stop words alone, of stop words and syntax
+ * (`the | a`), or with no term at all (`&`, `*`) is returned unchanged.
+ */
+export function withoutStopWords(query: string): string {
+  const tokens = query.match(QUERY_TOKENS) ?? [];
+  return leaveOut(leaveOut(tokens, isNoiseWord), isStopWord).join('');
 }
 
 // --- Vocabulary routing ------------------------------------------------------

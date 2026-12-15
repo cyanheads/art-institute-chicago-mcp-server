@@ -14,6 +14,7 @@ import {
   booleanInput,
   idListInput,
   inlineSafe,
+  inlineText,
   listInput,
   printableUrl,
   quoteBlock,
@@ -69,13 +70,23 @@ const ArtworkRecordSchema = z
       .array(
         z
           .object({
-            url: z.string().describe('IIIF image 843 px wide.'),
+            url: z
+              .string()
+              .describe(
+                'IIIF image 843 px wide; present for every alternate, public domain or not.',
+              ),
+            url_large: z
+              .string()
+              .optional()
+              .describe('IIIF image 1686 px wide; present only for public-domain works.'),
             iiif_info_url: z.string().describe('IIIF info.json URL for the image.'),
           })
           .describe('One alternate image.'),
       )
       .optional()
-      .describe('Alternate images (other views, details); same rights as the primary image.'),
+      .describe(
+        'Alternate images (other views, details), present whether or not the work has a primary image. Reusable only when is_public_domain is true.',
+      ),
     description: z
       .string()
       .optional()
@@ -184,8 +195,11 @@ function recordLines(artwork: ArtworkRecord): string[] {
   if (artwork.manifest_url)
     lines.push(`- **IIIF manifest:** ${printableUrl(artwork.manifest_url)}`);
   for (const [index, image] of (artwork.alt_images ?? []).entries()) {
+    const large = image.url_large
+      ? ` · large ${markdownImage(image.url_large, image.url_large)}`
+      : '';
     lines.push(
-      `- **Alternate image ${index + 1}:** display ${markdownImage(image.url, image.url)} · IIIF info ${printableUrl(image.iiif_info_url)}`,
+      `- **Alternate image ${index + 1}:** display ${markdownImage(image.url, image.url)}${large} · IIIF info ${printableUrl(image.iiif_info_url)}`,
     );
   }
   lines.push(
@@ -200,7 +214,8 @@ function recordLines(artwork: ArtworkRecord): string[] {
   if (artwork.related_media && artwork.related_media.length > 0) {
     lines.push('', '### Related media');
     for (const media of artwork.related_media) {
-      const kind = media.type ? ` (${inlineSafe(media.type)})` : '';
+      // One line: the closing parenthesis after a digits-only last line would open an ordered list.
+      const kind = media.type ? ` (${inlineSafe(inlineText(media.type))})` : '';
       lines.push(
         `- ${titleText(media.title)}${kind} · ${printableUrl(media.url)} · id ${inlineSafe(media.id)}`,
       );

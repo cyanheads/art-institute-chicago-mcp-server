@@ -14,6 +14,7 @@ import { searchAudioGuide } from '@/mcp-server/tools/definitions/search-audio-gu
 import { searchExhibitions } from '@/mcp-server/tools/definitions/search-exhibitions.tool.js';
 import { disposeAicService } from '@/services/aic/aic-service.js';
 import {
+  emptyResponder,
   jsonResponder,
   numberedSearch,
   scriptedFetch,
@@ -37,7 +38,7 @@ import {
 import audioHeaviest from '../fixtures/audio-heaviest.json' with { type: 'json' };
 
 afterEach(disposeAicService);
-const serveEmpty = () => installAicService(scriptedFetch(jsonResponder(searchEnvelope([], 0))));
+const serveEmpty = () => installAicService(scriptedFetch(emptyResponder));
 type Output = {
   cap: number;
   shown?: number;
@@ -73,9 +74,7 @@ const servePaged = (
   const isPage = (url: string) =>
     tool !== searchArtists || new URL(url).pathname.endsWith('/agents/search');
   const fetch = installAicService(
-    scriptedFetch((url, init) =>
-      isPage(url) ? upstream(url, init) : Response.json(searchEnvelope([], 0)),
-    ),
+    scriptedFetch((url, init) => (isPage(url) ? upstream(url, init) : emptyResponder(url, init))),
   );
   return { fetch, isPage };
 };
@@ -294,8 +293,13 @@ describe('bounded oversized reads', () => {
   );
 
   it.each([
-    [1001, [], 0, 'No subject values were returned'],
-    [5000, [{ key: 'gold', doc_count: 42 }], 1, 'More values exist: narrow with contains.'],
+    [10001, [], 0, 'No subject values were returned'],
+    [
+      50000,
+      [{ key: 'gold', doc_count: 42 }],
+      1,
+      'More values exist beyond the 10,000 one list holds: narrow with contains.',
+    ],
     [1e20, [{ key: 'gold', doc_count: 42 }], 0, ''],
   ] as const)(
     'preserves vocabulary guidance alongside a clamp at %j',
@@ -308,10 +312,10 @@ describe('bounded oversized reads', () => {
       const result = await run(lookupVocabulary, { vocabulary: 'subject', limit });
       const out = structuredOf<Output>(result);
       expect(searchBodyOf(urlOfCall(fetch))).toMatchObject({
-        aggs: { v: { terms: { size: 1000 } } },
+        aggs: { v: { terms: { size: 10000 } } },
       });
-      expect(out).toMatchObject({ cap: 1000, shown: buckets.length, truncated: other > 0 });
-      const notice = `Applied limit 1000 to requested limit ${limit}.`;
+      expect(out).toMatchObject({ cap: 10000, shown: buckets.length, truncated: other > 0 });
+      const notice = `Applied limit 10000 to requested limit ${limit}.`;
       expect(out.notice).toContain(notice);
       surfaces(result, notice);
       if (guidance) {
@@ -490,25 +494,27 @@ describe('bounded oversized reads', () => {
     surfaces(result, `Applied limit ${cap} to requested limit 5000`);
   });
   it('serves the vocabulary cap unclamped, with useful guidance at its ceiling', async () => {
-    const buckets = Array.from({ length: 1000 }, (_, index) => ({
+    const buckets = Array.from({ length: 10000 }, (_, index) => ({
       key: `subject ${index + 1}`,
-      doc_count: 2000 - index,
+      doc_count: 20000 - index,
     }));
     const fetch = installAicService(
       scriptedFetch(
         jsonResponder({ data: [], aggregations: { v: { buckets, sum_other_doc_count: 1 } } }),
       ),
     );
-    const result = await run(lookupVocabulary, { vocabulary: 'subject', limit: 1000 });
+    const result = await run(lookupVocabulary, { vocabulary: 'subject', limit: 10000 });
     const out = structuredOf<Output & { values: unknown[] }>(result);
-    expect(out).toMatchObject({ cap: 1000, shown: 1000, truncated: true });
-    expect(out.values).toHaveLength(1000);
+    expect(out).toMatchObject({ cap: 10000, shown: 10000, truncated: true });
+    expect(out.values).toHaveLength(10000);
     expect(searchBodyOf(urlOfCall(fetch))).toMatchObject({
-      aggs: { v: { terms: { size: 1000 } } },
+      aggs: { v: { terms: { size: 10000 } } },
     });
-    expect(out.notice).toBe('More values exist: narrow with contains.');
+    expect(out.notice).toBe(
+      'More values exist beyond the 10,000 one list holds: narrow with contains.',
+    );
     surfaces(result, 'narrow with contains');
-    surfaces(result, '- subject 1000 (1001 artworks)');
+    surfaces(result, '- subject 10000 (10001 artworks)');
   });
   it.each([
     [getArtworks, 100],
@@ -633,7 +639,7 @@ const SCALAR_INPUTS = [
   Object.entries(inputProperties(tool)).flatMap(([field, { type, maximum }]): ScalarInput[] => {
     const row = { name: `${tool.name}.${field}`, tool, required, field };
     if (type === 'integer' || type === 'number')
-      return [{ ...row, expected: 'number', value: field === 'limit' ? 1001 : maximum }];
+      return [{ ...row, expected: 'number', value: maximum ?? 1001 }];
     if (type === 'boolean') return [{ ...row, expected: 'boolean', value: true }];
     return [];
   }),
@@ -650,6 +656,7 @@ describe('number and boolean inputs', () => {
       'artic_search_artworks.public_domain_only',
       'artic_search_artworks.on_view_only',
       'artic_search_artworks.has_image',
+      'artic_search_artworks.has_sound',
       'artic_search_artworks.page',
       'artic_search_artworks.limit',
       'artic_get_artworks.include_related_media',
@@ -667,6 +674,7 @@ describe('number and boolean inputs', () => {
       'artic_search_audio_guide.limit',
       'artic_lookup_vocabulary.public_domain_only',
       'artic_lookup_vocabulary.limit',
+      'artic_lookup_vocabulary.offset',
     ]);
   });
 

@@ -10,6 +10,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getAicService } from '@/services/aic/aic-service.js';
 import {
+  classifyQuery,
   numberInput,
   PAGE_MAX,
   pageInfo,
@@ -24,6 +25,8 @@ import { clampNotice, limitInput } from '../result-limit.js';
 const SOURCE_CITATION =
   'Audio guide content © Art Institute of Chicago and third parties, https://www.artic.edu/terms';
 
+const MATCH_ALL_NOTICE = 'query * matched every audio-guide stop; no text condition applied.';
+
 export const searchAudioGuide = tool('artic_search_audio_guide', {
   title: 'Search audio guide',
   description:
@@ -36,7 +39,7 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
       .min(1)
       .max(200)
       .describe(
-        "Text matched against stop titles and transcripts; every word must match, except common English words such as the and of, which are ignored. An artwork's title or the artist's surname works well.",
+        "Text matched against stop titles and transcripts; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. An artwork's title or the artist's surname works well. Needs a word or number; * alone matches every stop.",
       ),
     page: numberInput(z.number().int().min(1).max(1000).default(1)).describe(
       'Page to return (1-based). A page must start within the first 1,000 matches; one that crosses match 1,000 holds only the rows up to it.',
@@ -105,6 +108,15 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
   },
   errors: [
     {
+      reason: 'query_without_terms',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'query holds only punctuation, currency or math signs, or search operators, with no letter, number, or symbol such as © or ★, and is not exactly *.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Put a word or number in query, or send query * alone to page through the audio-guide stops.',
+    },
+    {
       reason: 'page_beyond_window',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The page starts past match 1,000, the last reachable one: (page - 1) times the applied limit is 1,000 or more.',
@@ -148,6 +160,13 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
     ctx.enrich.total(0);
     ctx.enrich({ truncated: false, shown: 0, cap: input.limit });
 
+    const queryKind = classifyQuery(input.query);
+    if (queryKind === 'no_terms') {
+      throw ctx.fail(
+        'query_without_terms',
+        'query holds no word or number to search for; try an artwork title such as "Nighthawks".',
+      );
+    }
     const { firstMatch, position } = pageWindow(input.page, input.limit);
     if (position === 'beyond') {
       throw ctx.fail(
@@ -166,9 +185,12 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
     ctx.enrich({ shown });
 
     const fragments = clampNotice(ctx, searchAudioGuide.name, requestedLimit, input.limit);
+    if (queryKind === 'match_all') fragments.push(MATCH_ALL_NOTICE);
     if (result.total === 0) {
       fragments.push(
-        "No audio-guide stops matched. Try the artwork's title or the artist's surname; for a known work, artic_get_artworks lists related_media.",
+        queryKind === 'match_all'
+          ? 'No audio-guide stops matched.'
+          : "No audio-guide stops matched. Try the artwork's title or the artist's surname; for a known work, artic_get_artworks lists related_media.",
       );
     } else if (shown === 0) {
       fragments.push(

@@ -133,6 +133,24 @@ export function numberedSearch(
   };
 }
 
+/**
+ * Answers any request as the API answers one that matches nothing: an `ids=`
+ * listing with no records, and a search with no rows, a zero total, and an
+ * empty terms aggregation for each aggregation it names.
+ */
+export const emptyResponder: Responder = (url, init) => {
+  if (new URL(url).searchParams.has('ids')) return jsonResponder(envelope([]))(url, init);
+  const { aggs } = (typeof init.body === 'string' ? JSON.parse(init.body) : searchBodyOf(url)) as {
+    aggs?: Record<string, unknown>;
+  };
+  const aggregations =
+    aggs &&
+    Object.fromEntries(
+      Object.keys(aggs).map((name) => [name, { buckets: [], sum_other_doc_count: 0 }]),
+    );
+  return jsonResponder(searchEnvelope([], 0, aggregations ? { aggregations } : {}))(url, init);
+};
+
 /** A fetch fake that answers by URL pathname (e.g. `/api/v1/sounds`); unrouted paths fail loudly. */
 export function routedFetch(routes: Record<string, Responder>): Mock<FetchFn> {
   return vi.fn<FetchFn>(async (url, init) => {
@@ -323,6 +341,7 @@ export async function rejectionOf(promise: Promise<unknown>): Promise<unknown> {
 export function artworkParams(overrides: Partial<ArtworkSearchParams> = {}): ArtworkSearchParams {
   return {
     has_image: false,
+    has_sound: false,
     limit: 10,
     on_view_only: false,
     page: 1,
@@ -332,9 +351,10 @@ export function artworkParams(overrides: Partial<ArtworkSearchParams> = {}): Art
   };
 }
 
-/** A valid JSON envelope of exactly `bytes` bytes, padded through `info.license_text`. */
+/** A valid search envelope with no matches of exactly `bytes` bytes, padded through `info.license_text`. */
 export function envelopeOfBytes(bytes: number): string {
-  const frame = (pad: string) => JSON.stringify({ data: [], info: { license_text: pad } });
+  const frame = (pad: string) =>
+    JSON.stringify({ data: [], pagination: { total: 0 }, info: { license_text: pad } });
   const overhead = frame('').length;
   if (bytes < overhead) throw new Error(`Cannot build an envelope smaller than ${overhead} bytes`);
   return frame('x'.repeat(bytes - overhead));

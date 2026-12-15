@@ -24,6 +24,32 @@ it('explains stop words in the artist name query', () => {
   });
 });
 
+/** Matches a JSON Schema whose query description contains `text`. */
+const queryDescribing = (text: string) => ({
+  properties: { query: { description: expect.stringContaining(text) } },
+});
+
+it.each([
+  ['artic_search_artworks', searchArtworks.input, 'artwork'],
+  ['artic_search_exhibitions', searchExhibitions.input, 'exhibition'],
+  ['artic_search_artists', searchArtists.input, 'agent'],
+  ['artic_search_audio_guide', searchAudioGuide.input, 'stop'],
+] as const)('says %s query needs a word or number and * alone matches all', (_name, input, row) => {
+  expect(z.toJSONSchema(input, { io: 'input' })).toMatchObject(
+    queryDescribing(`Needs a word or number; * alone matches every ${row}`),
+  );
+});
+
+it.each([
+  ['artic_search_artworks', searchArtworks.input],
+  ['artic_search_exhibitions', searchExhibitions.input],
+  ['artic_search_audio_guide', searchAudioGuide.input],
+] as const)('says %s query ignores punctuation standing alone', (_name, input) => {
+  expect(z.toJSONSchema(input, { io: 'input' })).toMatchObject(
+    queryDescribing('punctuation standing alone such as &'),
+  );
+});
+
 it.each([
   ['artic_search_artworks', () => runToolContract(searchArtworks, {})],
   ['artic_search_artists', () => runToolContract(searchArtists, { query: 'Monet' })],

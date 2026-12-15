@@ -14,23 +14,24 @@ const clamps = createCounter(
   '{clamp}',
 );
 
+/**
+ * A whole number from `minimum` up, with no upper bound. Zod's int() also imposes a
+ * safe-integer ceiling, which would reject a request that is only over a cap or past the end.
+ */
+export function wholeNumber(minimum: number) {
+  return z
+    .number()
+    .check(({ value, issues }) => {
+      if (Number.isInteger(value)) return;
+      issues.push({ code: 'invalid_type', expected: 'int', format: 'safeint', input: value });
+    })
+    .min(minimum);
+}
+
 /** Resolve the advertised maximum and validation together when server config is available. */
 export function limitInput(defaultLimit: number, minimum = 1, cap = PAGE_MAX) {
   return z.lazy(() => {
-    // Zod's int() also imposes a safe-integer ceiling. Only the applied size enters arithmetic.
-    const integer = z
-      .number()
-      .check(({ value, issues }) => {
-        if (Number.isInteger(value)) return;
-        const issue = {
-          code: 'invalid_type',
-          expected: 'int',
-          format: 'safeint',
-          input: value,
-        } as const;
-        issues.push(issue);
-      })
-      .min(minimum);
+    const integer = wholeNumber(minimum);
     const limit = getServerConfig().clampLimits ? integer : integer.max(cap);
     return numberInput(limit.meta({ type: 'integer' }).default(defaultLimit));
   });

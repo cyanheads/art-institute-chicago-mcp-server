@@ -78,6 +78,231 @@ export function aggregationEnvelope(
   });
 }
 
+// --- Live envelope shapes -------------------------------------------------------
+
+const LIVE_INFO = {
+  license_text: 'Synthetic license text in the place the live envelope carries it.',
+  license_links: [
+    'https://creativecommons.org/publicdomain/zero/1.0/',
+    'https://www.artic.edu/terms',
+  ],
+  version: '1.17',
+};
+const LIVE_CONFIG = { iiif_url: IIIF_URL, website_url: 'https://www.artic.edu' };
+
+/** Live `pagination`: a counts-only (`limit: 0`) page has no page count or current page. */
+function livePagination(total: number, limit: number) {
+  return limit === 0
+    ? { total, limit, offset: 0, total_pages: null, current_page: null }
+    : { total, limit, offset: 0, total_pages: Math.ceil(total / limit), current_page: 1 };
+}
+
+/** One `top_hits` hit as the search backend serves it; a sorted hit has no score. */
+function liveHit(id: number, source: Record<string, unknown>, sorted = false) {
+  return {
+    _index: 'prod-artworks',
+    _id: String(id),
+    _score: sorted ? null : 720.09155,
+    _source: source,
+    ...(sorted ? { sort: [1] } : {}),
+  };
+}
+
+/**
+ * Every envelope shape the service reads, keyed by its reader, as the live API
+ * serves it: every key, `null`, and number type kept, trimmed to a record or
+ * two, with synthetic text.
+ */
+export const LIVE_ENVELOPES = {
+  'artwork search': {
+    preference: null,
+    pagination: livePagination(0, 0),
+    data: [],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'artwork search with facets': {
+    preference: null,
+    pagination: livePagination(8, 2),
+    data: [
+      {
+        _score: 720.09155,
+        id: 111628,
+        title: 'Synthetic Work 111628',
+        artist_id: 34996,
+        fiscal_year: 1942,
+        gallery_title: null,
+        image_id: IMAGE_ID,
+        thumbnail: { lqip: 'data:image/gif;base64,R0lGODlhBQAEAPQAAA==', width: 100, height: 80 },
+      },
+    ],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+    aggregations: {
+      department: {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: 0,
+        buckets: [{ key: 'Arts of the Americas', doc_count: 4 }],
+      },
+      artist: {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: 2,
+        buckets: [
+          {
+            key: 34996,
+            doc_count: 4,
+            label: {
+              hits: {
+                total: { value: 4, relation: 'eq' },
+                max_score: 720.09155,
+                hits: [
+                  liveHit(111628, { artist_ids: [34996], artist_titles: ['Synthetic Artist'] }),
+                ],
+              },
+            },
+          },
+        ],
+      },
+    },
+  },
+  'agent search': {
+    preference: null,
+    pagination: livePagination(2, 10),
+    data: [{ _score: 312.4, id: 35809, title: 'Synthetic Agent 35809', ulan_id: 500019484 }],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'exhibition search': {
+    preference: null,
+    pagination: livePagination(9, 2),
+    data: [{ _score: null, id: 9036, title: 'Synthetic Exhibition 9036', artwork_ids: [] }],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'audio-guide search': {
+    preference: null,
+    pagination: livePagination(9, 2),
+    data: [{ _score: 98.2, id: 1675, title: 'Synthetic audio stop 1675', transcript: null }],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'artist work stats': {
+    preference: null,
+    pagination: livePagination(46, 0),
+    data: [],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+    aggregations: {
+      by_artist: {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: 0,
+        buckets: [
+          {
+            key: 35809,
+            doc_count: 46,
+            works: {
+              hits: {
+                total: { value: 46, relation: 'eq' },
+                max_score: null,
+                hits: [
+                  liveHit(
+                    14598,
+                    { id: 14598, title: 'Synthetic Work', date_display: '1867' },
+                    true,
+                  ),
+                ],
+              },
+            },
+          },
+        ],
+      },
+    },
+  },
+  vocabulary: {
+    preference: null,
+    pagination: livePagination(133425, 0),
+    data: [],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+    aggregations: {
+      v: {
+        doc_count_error_upper_bound: 0,
+        sum_other_doc_count: 0,
+        buckets: [
+          { key: 'Synthetic subject', doc_count: 4238 },
+          { key: 'Another subject', doc_count: 3301 },
+        ],
+      },
+    },
+  },
+  'artworks by id': {
+    data: [
+      {
+        id: 111628,
+        title: 'Synthetic Work 111628',
+        edition: null,
+        fiscal_year: 1942,
+        copyright_notice: null,
+        sound_ids: [soundUuid(1)],
+        text_ids: [],
+        section_ids: [],
+      },
+    ],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'agents by id': {
+    data: [{ id: 35809, title: 'Synthetic Agent 35809', description: null }],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'sounds by id': {
+    preference: null,
+    pagination: livePagination(1, 1),
+    data: [
+      {
+        _score: 1,
+        id: soundUuid(1),
+        title: 'Synthetic stop',
+        type: 'sound',
+        content: `https://www.artic.edu/assets/${soundUuid(1)}`,
+      },
+    ],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'texts by id': {
+    preference: null,
+    pagination: livePagination(1, 1),
+    data: [
+      {
+        _score: 1,
+        id: textUuid(1),
+        title: 'Synthetic text',
+        type: 'text',
+        content: `https://www.artic.edu/assets/${textUuid(1)}`,
+      },
+    ],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+  'sections by id': {
+    preference: null,
+    pagination: livePagination(1, 1),
+    data: [
+      {
+        _score: 1,
+        id: 421375,
+        title: 'Synthetic Entry',
+        web_url: 'https://publications.artic.edu/synthetic/reader/works/section/421375',
+        publication_title: 'Synthetic Catalogue',
+      },
+    ],
+    info: LIVE_INFO,
+    config: LIVE_CONFIG,
+  },
+} as const;
+
 // --- Records -----------------------------------------------------------------
 
 /** A fully populated artwork record, every allowlisted field present. */

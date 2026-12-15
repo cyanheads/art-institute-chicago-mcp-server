@@ -633,6 +633,7 @@ describe('loadArtworkRecords', () => {
       ['a rejected 403 JSON', jsonResponder({ status: 403, error: 'Forbidden' }, 403)],
       ['a network failure', networkErrorResponder()],
       ['an unreadable body', textResponder('not json')],
+      ['a body whose sound has a numeric id', jsonResponder(envelope([{ id: 5, content: 'x' }]))],
     ])('returns the records without media and a notice on %s', async (_name, sounds) => {
       withBrokenSounds(sounds);
       const result = await loadArtworkRecords(request([1, 2]), createMockContext());
@@ -1077,6 +1078,7 @@ describe('loadArtworkRecords', () => {
         ['a 400 rejection', textResponder(ES_BAD_REQUEST_TEXT, 400)],
         ['a network failure', networkErrorResponder()],
         ['an unreadable body', textResponder('not json')],
+        ['a body whose section has a string id', jsonResponder(envelope([{ id: '421375' }]))],
       ])('of the sections on %s degrades the same way', async (_name, sections) => {
         setupLinked([linkedArtwork(1)], {
           sounds: soundsResponder([1]),

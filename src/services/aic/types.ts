@@ -1,41 +1,98 @@
 /**
- * @fileoverview Raw Art Institute of Chicago API payload types and the
- * normalized domain shapes the service returns. Raw fields are optional unless
- * the API guarantees them; normalized shapes omit what the upstream left empty.
+ * @fileoverview Art Institute of Chicago API response schemas, raw record
+ * types, and the normalized domain shapes the service returns. There is one
+ * response schema per shape a reader reads, and each requires only what its
+ * reader reads: record fields other than `id`, and the envelope's `info` and
+ * `config`, pass through to normalizers that read them defensively. Schemas
+ * carry no transforms or defaults, so a cached body read back with
+ * `JSON.parse` has the shape its schema accepted. Raw record fields are
+ * optional unless the API guarantees them; normalized shapes omit what the
+ * upstream left empty.
  * @module services/aic/types
  */
 
-// --- Raw upstream payloads ---------------------------------------------------
+import { z } from '@cyanheads/mcp-ts-core';
 
-/** Response envelope shared by search, listing, and `ids=` batch routes. */
-export interface RawEnvelope<T> {
-  aggregations?: Record<string, RawAggregation>;
-  config?: { iiif_url?: string | null; website_url?: string | null } | null;
-  data?: T[] | null;
-  info?: { license_text?: string | null } | null;
-  pagination?: { total?: number | null } | null;
+// --- Response schemas --------------------------------------------------------
+
+const count = z.int().nonnegative();
+
+/** Every 2xx body carries a `data` array. */
+const RawEnvelopeSchema = z.looseObject({ data: z.array(z.unknown()) });
+export type RawEnvelope = z.infer<typeof RawEnvelopeSchema>;
+
+/** `ids=` listings and the `/sections` id search: rows with an integer `id`; no `pagination`. */
+export const IntIdListingSchema = RawEnvelopeSchema.extend({
+  data: z.array(z.looseObject({ id: z.int() })),
+});
+export type IntIdListing = z.infer<typeof IntIdListingSchema>;
+
+/** The `/sounds` and `/texts` id searches: rows with a uuid string `id`. */
+export const StringIdListingSchema = RawEnvelopeSchema.extend({
+  data: z.array(z.looseObject({ id: z.string() })),
+});
+
+/** The paged searches (artworks, agents, exhibitions, mobile sounds): rows and the total paging reads. */
+export const PagedSearchSchema = IntIdListingSchema.extend({
+  pagination: z.looseObject({ total: count }),
+});
+
+/** A terms-aggregation bucket; `key` is a number on a numeric field such as `artist_ids`. */
+const RawBucketSchema = z.looseObject({
+  key: z.union([z.string(), z.number()]),
+  doc_count: count,
+});
+
+function termsAggregation<Bucket extends z.ZodType>(bucket: Bucket) {
+  return z.looseObject({ buckets: z.array(bucket), sum_other_doc_count: count });
 }
 
-export interface RawBucket {
-  doc_count: number;
-  key: string | number;
-  [subAggregation: string]: unknown;
+const RawAggregationSchema = termsAggregation(RawBucketSchema);
+
+/** A `top_hits` sub-aggregation; each hit's `_source` is read defensively. */
+const RawTopHitsSchema = z.looseObject({
+  hits: z.looseObject({ hits: z.array(z.looseObject({ _source: z.unknown().optional() })) }),
+});
+
+/** `aggregate()`: the vocabulary aggregation `v`. */
+export const VocabularySchema = RawEnvelopeSchema.extend({
+  aggregations: z.looseObject({ v: RawAggregationSchema }),
+});
+
+/** `artistWorkStats()`: one bucket per credited agent, each with its sample `works`. */
+export const ArtistWorkStatsSchema = RawEnvelopeSchema.extend({
+  aggregations: z.looseObject({
+    by_artist: termsAggregation(RawBucketSchema.extend({ works: RawTopHitsSchema })),
+  }),
+});
+
+/** Each facet's aggregation; the artist facet's buckets carry the `label` hit that names them. */
+const FacetAggregationsSchema = z
+  .looseObject({
+    department: RawAggregationSchema,
+    artwork_type: RawAggregationSchema,
+    style: RawAggregationSchema,
+    subject: RawAggregationSchema,
+    classification: RawAggregationSchema,
+    material: RawAggregationSchema,
+    technique: RawAggregationSchema,
+    theme: RawAggregationSchema,
+    place_of_origin: RawAggregationSchema,
+    gallery: RawAggregationSchema,
+    artist: termsAggregation(RawBucketSchema.extend({ label: RawTopHitsSchema })),
+  } satisfies Record<FacetName, z.ZodType>)
+  .partial();
+export type FacetAggregations = z.infer<typeof FacetAggregationsSchema>;
+
+/** A collection search: a paged search carrying an aggregation for every facet it requests. */
+export function artworkSearchSchema(facets: readonly FacetName[]) {
+  return PagedSearchSchema.extend({ aggregations: FacetAggregationsSchema.optional() }).refine(
+    (body) => facets.every((name) => body.aggregations?.[name] !== undefined),
+    { path: ['aggregations'], message: 'Expected an aggregation for every requested facet' },
+  );
 }
 
-export interface RawAggregation {
-  buckets?: RawBucket[];
-  sum_other_doc_count?: number;
-}
-
-export interface RawTopHits<S> {
-  hits?: { hits?: { _source?: S }[] };
-}
-
-/** Parallel raw credit arrays; validate only after finding the bucket's source index. */
-export interface RawArtistFacetHit {
-  artist_ids?: unknown;
-  artist_titles?: unknown;
-}
+// --- Raw upstream records ----------------------------------------------------
 
 export interface RawThumbnail {
   alt_text?: string | null;
@@ -162,6 +219,8 @@ export interface ArtworkImage {
 export interface AltImage {
   iiif_info_url: string;
   url: string;
+  /** 1686px URL, only for public-domain works, as on the primary image. */
+  url_large?: string;
 }
 
 /** Compact artwork row returned by collection search. */

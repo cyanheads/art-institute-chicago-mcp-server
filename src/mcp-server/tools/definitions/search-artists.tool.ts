@@ -11,8 +11,10 @@ import { getAicService } from '@/services/aic/aic-service.js';
 import {
   blankAsUnset,
   booleanInput,
+  classifyQuery,
   idListInput,
   inlineSafe,
+  inlineText,
   numberInput,
   numericIdItem,
   PAGE_MAX,
@@ -29,6 +31,8 @@ import { clampNotice, limitInput } from '../result-limit.js';
 
 const STATS_DEGRADED =
   "Artwork counts could not be loaded; pass an id as artist_id to artic_search_artworks to count and list that agent's works.";
+
+const MATCH_ALL_NOTICE = 'query * matched every agent; only the other filters applied.';
 
 const ArtistSchema = z
   .object({
@@ -93,7 +97,7 @@ const ArtistSchema = z
 type Artist = z.infer<typeof ArtistSchema>;
 
 function artistLines(artist: Artist): string[] {
-  const name = artist.name === '' ? '(name not recorded)' : inlineSafe(artist.name);
+  const name = artist.name === '' ? '(name not recorded)' : inlineSafe(inlineText(artist.name));
   const lines = [`## ${name} (id ${artist.id})`];
   if (artist.ulan_id !== undefined) lines.push(`- **Getty ULAN:** ${artist.ulan_id}`);
   if (artist.sort_name) lines.push(`- **Sort name:** ${inlineSafe(artist.sort_name)}`);
@@ -128,7 +132,7 @@ export const searchArtists = tool('artic_search_artists', {
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: blankAsUnset(z.string().trim().max(120).optional()).describe(
-      'Search names and alternate names. The museum ignores common English stop words such as the and of. All remaining words must match. Pass query or ids, not both.',
+      'Search names and alternate names. The museum ignores common English stop words such as the and of. All remaining words must match. Needs a word or number; * alone matches every agent, to list by artists_only, born_from, and born_to. Pass query or ids, not both.',
     ),
     ids: idListInput(
       z.array(z.number().int().positive()).max(1000).optional(),
@@ -228,6 +232,15 @@ export const searchArtists = tool('artic_search_artists', {
       retryable: false,
       severity: 'notice',
       recovery: 'Pass either query or ids to artic_search_artists, not both, then call again.',
+    },
+    {
+      reason: 'query_without_terms',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'query holds only punctuation, currency or math signs, or search operators, with no letter, number, or symbol such as © or ★, and is not exactly *.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Put a name in query, or send query * alone to list agents by artists_only, born_from, and born_to.',
     },
     {
       reason: 'invalid_year_range',
@@ -335,6 +348,13 @@ export const searchArtists = tool('artic_search_artists', {
     if (!query) {
       throw ctx.fail('query_or_ids_required', 'Neither query nor ids was given.');
     }
+    const queryKind = classifyQuery(query);
+    if (queryKind === 'no_terms') {
+      throw ctx.fail(
+        'query_without_terms',
+        'query holds no word or number to search for; try a name such as "Monet".',
+      );
+    }
     const { firstMatch, position } = pageWindow(input.page, input.limit);
     if (position === 'beyond') {
       throw ctx.fail(
@@ -371,20 +391,23 @@ export const searchArtists = tool('artic_search_artists', {
     ctx.enrich({ shown });
 
     const fragments = clampNotice(ctx, searchArtists.name, requestedLimit, input.limit);
+    if (queryKind === 'match_all') fragments.push(MATCH_ALL_NOTICE);
     if (result.total === 0) {
-      fragments.push(
-        'No agents matched.',
-        'Common English stop words are ignored. Try the surname alone.',
-      );
+      fragments.push('No agents matched.');
+      if (queryKind === 'terms') {
+        fragments.push('Common English stop words are ignored. Try the surname alone.');
+      }
       if (input.artists_only) {
         fragments.push('Set artists_only false to include donors and organizations.');
       }
       if (input.born_from !== undefined || input.born_to !== undefined) {
         fragments.push('Widen born_from/born_to.');
       }
-      fragments.push(
-        'Or match credited names in artwork records with artic_search_artworks artist.',
-      );
+      if (queryKind === 'terms') {
+        fragments.push(
+          'Or match credited names in artwork records with artic_search_artworks artist.',
+        );
+      }
     } else if (shown === 0) {
       fragments.push(
         `Page ${input.page} is past the last match (${result.total} total); request a lower page.`,

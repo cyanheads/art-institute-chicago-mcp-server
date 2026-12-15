@@ -41,12 +41,15 @@ import {
   urlOfCall,
 } from '../fixtures/aic-service-kit.js';
 import {
+  asLines,
   errorOf,
   fieldOf,
   HOSTILE_INLINE,
   HOSTILE_INLINE_RENDERED,
+  HOSTILE_INLINE_TEXT,
   hasNoUnsafeCharacters,
   installAicService,
+  MULTI_LINE_VALUES,
   recoveryFor,
   structuredOf,
   textOf,
@@ -74,7 +77,7 @@ import {
   textRecord,
   textUuid,
 } from '../fixtures/aic-upstream.js';
-import { markdownText } from '../fixtures/markdown.js';
+import { bulletItem, markdownBlocks, markdownText } from '../fixtures/markdown.js';
 
 interface GetRun {
   artworks: Record<string, unknown>[];
@@ -94,9 +97,13 @@ const ARTWORKS = '/api/v1/artworks';
 const DETAIL_FIELDS =
   'id,title,alt_titles,main_reference_number,fiscal_year,artist_display,artist_id,artist_ids,date_display,date_start,date_end,date_qualifier_title,place_of_origin,medium_display,dimensions,inscriptions,credit_line,copyright_notice,edition,artwork_type_title,department_title,classification_title,style_title,style_titles,subject_titles,material_titles,technique_titles,theme_titles,is_public_domain,is_on_view,gallery_title,on_loan_display,image_id,alt_image_ids,thumbnail,sound_ids,section_ids,text_ids';
 
-/** `HOSTILE_INLINE_RENDERED` for a field the service passes through the HTML-to-text step, which removes the tag. */
+/** `HOSTILE_INLINE` rendered after the service's HTML-to-text step, which removes the tag and folds the CRLF to a space. */
 const HOSTILE_CONVERTED_RENDERED =
   'Bad \\[link\\](https://example.test) end # Injected heading tail';
+
+/** `HOSTILE_INLINE` in a one-line slot, which flattens the CRLF to a space. */
+const HOSTILE_ONE_LINE_RENDERED =
+  'Bad \\[link\\](https://example.test) \\<img src=x> end # Injected heading tail';
 
 const DEGRADED_NOTICE =
   'The linked sound recordings could not be loaded; the artwork records themselves are complete. Call artic_get_artworks again to retry.';
@@ -431,6 +438,45 @@ describe('artic_get_artworks results', () => {
     expect(record).not.toHaveProperty('manifest_url');
     expect(record?.image).not.toHaveProperty('url_large');
   });
+
+  it.each([
+    [
+      'public domain: the large URL on both surfaces',
+      true,
+      ` · large ${IIIF_URL}/${ALT_IMAGE_ID}/full/1686,/0/default.jpg`,
+    ],
+    ['in copyright: the display URL only', false, ''],
+  ])(
+    'returns an alternates-only work without image and with alt_images, %s',
+    async (_name, isPublicDomain, large) => {
+      serve([
+        artworkRecord(70207, {
+          is_public_domain: isPublicDomain,
+          image_id: null,
+          thumbnail: null,
+          alt_image_ids: [ALT_IMAGE_ID],
+        }),
+      ]);
+      const result = await get({ ids: [70207], sections: [], include_related_media: false });
+      const [record] = structuredOf<GetRun>(result).artworks;
+      expect(record).not.toHaveProperty('image');
+      expect(record?.alt_images).toEqual([
+        {
+          url: `${IIIF_URL}/${ALT_IMAGE_ID}/full/843,/0/default.jpg`,
+          ...(isPublicDomain && {
+            url_large: `${IIIF_URL}/${ALT_IMAGE_ID}/full/1686,/0/default.jpg`,
+          }),
+          iiif_info_url: `${IIIF_URL}/${ALT_IMAGE_ID}/info.json`,
+        },
+      ]);
+      const text = textOf(result);
+      expect(text).not.toContain('**Image (');
+      expect(markdownText(text)).toContain(
+        `Alternate image 1: display ${IIIF_URL}/${ALT_IMAGE_ID}/full/843,/0/default.jpg${large} · IIIF info ${IIIF_URL}/${ALT_IMAGE_ID}/info.json`,
+      );
+      if (!isPublicDomain) expect(text).not.toContain('1686');
+    },
+  );
 
   it('survives a record that carries nothing but an id', async () => {
     serve([sparseArtworkRecord(5)]);
@@ -1269,6 +1315,42 @@ describe('artic_get_artworks publication sections and text documents', () => {
       'themes',
     ]);
   });
+
+  type ImageUrls = {
+    properties: { url: { description: string }; url_large: { description: string } };
+  };
+  const imageSchemas = () => {
+    const record = (
+      z.toJSONSchema(getArtworks.output) as unknown as {
+        properties: {
+          artworks: {
+            items: { properties: { image: ImageUrls; alt_images: { items: ImageUrls } } };
+          };
+        };
+      }
+    ).properties.artworks.items.properties;
+    return { primary: record.image.properties, alternate: record.alt_images.items.properties };
+  };
+
+  it('describes the 843 px display URL on every image and the large URL for public domain only', () => {
+    for (const urls of Object.values(imageSchemas())) {
+      expect(urls.url.description).toMatch(/^IIIF image 843 px wide/);
+      expect(urls.url_large.description).toBe(
+        'IIIF image 1686 px wide; present only for public-domain works.',
+      );
+    }
+  });
+
+  // The IIIF server answers 403 to an 843 px request on a source narrower than that (an
+  // alternate of artwork 3538 is 545 px), so the URL is always present but not always served.
+  it('says the display URL is present for every image, never that it is available', () => {
+    const { primary, alternate } = imageSchemas();
+    expect(primary.url.description).toContain('present for every image, public domain or not');
+    expect(alternate.url.description).toContain(
+      'present for every alternate, public domain or not',
+    );
+    for (const { url } of [primary, alternate]) expect(url.description).not.toMatch(/available/);
+  });
 });
 
 // --- format() ----------------------------------------------------------------------------------------------
@@ -1355,6 +1437,19 @@ describe('artic_get_artworks format', () => {
     );
   });
 
+  it('prints a related-media type on one line, so its closing parenthesis cannot open a list', async () => {
+    const uuid = soundUuid(1);
+    serve([withSounds(1, 1, 1)], [soundRecord(uuid, { title: 'A', type: 'Audio\r\n1' })]);
+    const result = await get({ ids: [1] });
+    const blocks = markdownBlocks(textOf(result));
+    expect(blocks).toContainEqual(
+      bulletItem(`A (Audio 1) · https://www.artic.edu/assets/${uuid} · id ${uuid}`),
+    );
+    expect(blocks.filter((block) => block.containers.includes('ordered_list'))).toEqual([]);
+    const [record] = structuredOf<GetRun>(result).artworks;
+    expect(fieldOf<{ type: string }[]>(record, 'related_media')[0]?.type).toBe('Audio\r\n1');
+  });
+
   it('keeps a hostile related-media id and asset URL inside their list item', async () => {
     const id = 'uuid\r\n# Injected id';
     serve(
@@ -1363,8 +1458,10 @@ describe('artic_get_artworks format', () => {
     );
     const result = await get({ ids: [1] });
     const text = textOf(result);
-    expect(markdownText(text)).toContain(
-      'A (sound) · https://www.artic.edu/assets/x%0A#%20Injected%20url · id uuid # Injected id',
+    expect(markdownBlocks(text)).toContainEqual(
+      bulletItem(
+        'A (sound) · https://www.artic.edu/assets/x%0A#%20Injected%20url · id uuid\n# Injected id',
+      ),
     );
     expect(text.split('\n').filter((line) => line.startsWith('# Injected'))).toEqual([]);
     const [record] = structuredOf<GetRun>(result).artworks;
@@ -1434,8 +1531,37 @@ describe('artic_get_artworks format', () => {
     }
     expect(text).toContain(`- **On loan:** ${HOSTILE_CONVERTED_RENDERED}`);
     expect(text).toContain(
-      `- ${HOSTILE_CONVERTED_RENDERED} (${HOSTILE_INLINE_RENDERED}) · [https://www.artic.edu/assets/${soundUuid(1)}](<https://www.artic.edu/assets/${soundUuid(1)}>)`,
+      `- ${HOSTILE_CONVERTED_RENDERED} (${HOSTILE_ONE_LINE_RENDERED}) · [https://www.artic.edu/assets/${soundUuid(1)}](<https://www.artic.edu/assets/${soundUuid(1)}>)`,
     );
+    const blocks = markdownBlocks(text);
+    expect(blocks.filter((block) => block.type === 'heading').map((block) => block.text)).toEqual([
+      'Artworks (1 records)',
+      'Study # Injected title <x> [y] (id 1)',
+      'Inscriptions',
+      'Short description',
+      'Description',
+      'Provenance',
+      'Exhibition history',
+      'Publication history',
+      'Catalogue',
+      'Related media',
+      'License',
+    ]);
+    expect(blocks).toContainEqual(bulletItem(`Artist: ${HOSTILE_INLINE_TEXT} · artist_id 900`));
+    for (const label of [
+      'Reference number',
+      'Date qualifier',
+      'Dimensions',
+      'Credit line',
+      'Copyright notice',
+      'Edition',
+      'Classification',
+      'Style',
+      'Styles',
+      'Subjects',
+    ]) {
+      expect(blocks).toContainEqual(bulletItem(`${label}: ${HOSTILE_INLINE_TEXT}`));
+    }
 
     expect(text).toContain('### Inscriptions\n> Line one\n> \\# Injected heading\n>\n> Line three');
     for (const heading of ['Provenance', 'Exhibition history', 'Publication history']) {
@@ -1454,6 +1580,36 @@ describe('artic_get_artworks format', () => {
     expect(record?.dimensions).toBe(HOSTILE_INLINE);
     expect(record?.inscriptions).toBe('Line one\n# Injected heading\n\nLine three\u0007‮');
     expect(record?.provenance).toBe('Line one # Injected heading\n\nLine three\u0007‮');
+  });
+
+  it('reads back every line of a multi-line catalog field from content[], as structuredContent holds it', async () => {
+    const values = MULTI_LINE_VALUES;
+    serve([
+      artworkRecord(1, {
+        artist_display: values.artist_display,
+        date_display: values.date_display,
+        medium_display: values.medium,
+        dimensions: values.dimensions,
+        credit_line: values.credit_line,
+        copyright_notice: values.copyright_notice,
+        edition: values.edition,
+      }),
+    ]);
+    const result = await get({ ids: [1], sections: [], include_related_media: false });
+    const [record] = structuredOf<GetRun>(result).artworks;
+    const blocks = markdownBlocks(textOf(result));
+    for (const [label, field, after] of [
+      ['Artist', 'artist_display', ' · artist_id 900'],
+      ['Date', 'date_display', ' · start 1890 · end 1890'],
+      ['Medium', 'medium', ''],
+      ['Dimensions', 'dimensions', ''],
+      ['Credit line', 'credit_line', ''],
+      ['Copyright notice', 'copyright_notice', ''],
+      ['Edition', 'edition', ''],
+    ] as const) {
+      expect(record?.[field]).toBe(values[field]);
+      expect(blocks).toContainEqual(bulletItem(`${label}: ${asLines(values[field])}${after}`));
+    }
   });
 
   it('renders link, image, and decoded HTML in quoted free text as inert text', async () => {

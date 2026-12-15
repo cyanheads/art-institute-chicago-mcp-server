@@ -28,7 +28,7 @@
     "AIC_CLAMP_LIMITS": {
       "type": "string",
       "title": "Clamp result limits",
-      "description": "Cap oversized limits at 100 search rows or 1,000 vocabulary values (default true). Set false to reject larger requests.",
+      "description": "Cap oversized limits at 100 search rows or 10,000 vocabulary values (default true). Set false to reject larger requests.",
       "default": ""
     }
   },
