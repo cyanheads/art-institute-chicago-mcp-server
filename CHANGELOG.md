@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-16
+
+Image URLs request the source width when a source is narrower than 843 px, so they serve instead of returning 403; titles with a word beside a parenthesis and artist names such as Will Wilson search correctly; concurrent identical requests share one upstream fetch.
+
 ## [0.4.1](changelog/0.4.x/0.4.1.md) — 2026-12-15
 
 Vocabulary lookups page up to 10,000 values with offset, artwork searches filter by linked sound recordings and count works with only alternate views as having images, queries with no searchable word are refused, and multi-line fields keep their line breaks.
