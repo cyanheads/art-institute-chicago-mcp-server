@@ -14,12 +14,14 @@ const ArtworkImageSchema = z
     url: z
       .string()
       .describe(
-        'IIIF image 843 px wide, the museum display size; present for every image, public domain or not.',
+        'IIIF image 843 px wide, the museum display size, or the source width when the source is narrower; present for every image, public domain or not.',
       ),
     url_large: z
       .string()
       .optional()
-      .describe('IIIF image 1686 px wide; present only for public-domain works.'),
+      .describe(
+        'IIIF image requested 1686 px wide; present only for public-domain works whose source is at least 1686 px wide or of unknown width. The museum may redirect it to the 843 px url.',
+      ),
     iiif_info_url: z
       .string()
       .describe('IIIF info.json URL listing the image dimensions, sizes, and tiles.'),

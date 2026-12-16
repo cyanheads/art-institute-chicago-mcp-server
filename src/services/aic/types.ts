@@ -27,7 +27,7 @@ export const IntIdListingSchema = RawEnvelopeSchema.extend({
 });
 export type IntIdListing = z.infer<typeof IntIdListingSchema>;
 
-/** The `/sounds` and `/texts` id searches: rows with a uuid string `id`. */
+/** The `/sounds`, `/texts`, and `/images` id searches: rows with a uuid string `id`. */
 export const StringIdListingSchema = RawEnvelopeSchema.extend({
   data: z.array(z.looseObject({ id: z.string() })),
 });
@@ -156,6 +156,12 @@ export interface RawMediaAsset {
   type?: string | null;
 }
 
+/** The field read from an `/images` record: the source width in px. */
+export interface RawImage {
+  id: string;
+  width?: number | null;
+}
+
 /** The fields read from a `/sections` record. */
 export interface RawSection {
   id: number;
@@ -218,9 +224,17 @@ export interface ArtworkImage {
 
 export interface AltImage {
   iiif_info_url: string;
+  /** 843 px, or the source width when narrower; 843 px when the width is unknown. */
   url: string;
-  /** 1686px URL, only for public-domain works, as on the primary image. */
+  /** 1686 px URL, for public-domain works unless the source is known to be narrower, as on the primary image. */
   url_large?: string;
+}
+
+/** The source width of one image, from its `/images` record. */
+export interface ImageWidth {
+  id: string;
+  /** Pixels; always a positive integer. */
+  width: number;
 }
 
 /** Compact artwork row returned by collection search. */

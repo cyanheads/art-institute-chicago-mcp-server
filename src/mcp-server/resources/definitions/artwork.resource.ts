@@ -14,7 +14,7 @@ export const artworkResource = resource('artic://artworks/{id}', {
   name: 'artic-artwork',
   title: 'Artwork record',
   description:
-    'Read one Art Institute of Chicago artwork record by id as JSON: the artic_get_artworks record with the description and provenance sections, related media, and publication sections, plus the API license text, the CC BY 4.0 attribution when description text is present, the publication license text and citation when publication sections are present, and a notice when linked sound recordings, publication sections, or text documents were capped or could not load.',
+    'Read one Art Institute of Chicago artwork record by id as JSON: the artic_get_artworks record with the description and provenance sections, related media, and publication sections, plus the API license text, the CC BY 4.0 attribution when description text is present, the publication license text and citation when publication sections are present, and a notice when linked sound recordings, publication sections, or text documents were capped or could not load, or when an image width is unknown.',
   mimeType: 'application/json',
   params: z.object({
     id: z

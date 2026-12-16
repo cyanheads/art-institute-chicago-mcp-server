@@ -1,9 +1,10 @@
 /**
  * @fileoverview Client for the Art Institute of Chicago public API
  * (`api.artic.edu/api/v1`). Builds every query from validated inputs, then sends
- * it through one request boundary: an in-process response cache, a process-wide
- * pacer under the anonymous rate limit, a retry loop inside a total deadline, a
- * byte-bounded body read, and status classification tuned to this API's error shapes.
+ * it through one request boundary: an in-process response cache, one request
+ * per URL in flight that concurrent callers share, a process-wide pacer under the
+ * anonymous rate limit, a retry loop inside a total deadline, a byte-bounded body
+ * read, and status classification tuned to this API's error shapes.
  * @module services/aic/aic-service
  */
 
@@ -27,8 +28,10 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import {
   API_BASE_URL,
+  artistMatchText,
   artworkWebUrl,
   buildImage,
+  DISPLAY_WIDTH,
   definedOnly,
   htmlField,
   httpUrl,
@@ -43,6 +46,7 @@ import {
   pageWindow,
   plausibleYear,
   rankingText,
+  sourceWidth,
   stringList,
   VOCABULARY_FIELDS,
   VOCABULARY_FILTERS,
@@ -63,12 +67,14 @@ import type {
   Exhibition,
   FacetAggregations,
   FacetName,
+  ImageWidth,
   IntIdListing,
   PublicationSection,
   RawAgent,
   RawArtwork,
   RawEnvelope,
   RawExhibition,
+  RawImage,
   RawMediaAsset,
   RawMobileSound,
   RawSection,
@@ -94,6 +100,13 @@ const ATTEMPT_TIMEOUT_MS = 10_000;
  * 10-second cooldown, so one rate limit alone leaves a record at least its first two kinds.
  */
 const LINKED_LOAD_MAX_WAIT_MS = 12_000;
+/**
+ * The longest the alternate images' widths wait for a request slot. Below the pacer's 10-second
+ * cooldown, so a rate limit drops them at once rather than holding a place in the queue ahead of a
+ * linked load's retry, which would cost that load the margin `LINKED_LOAD_MAX_WAIT_MS` keeps; an
+ * alternate whose width did not load keeps its 843 px url.
+ */
+const IMAGE_WIDTHS_MAX_WAIT_MS = 9_000;
 /** The longest query string, without the `?`, the API's edge firewall lets a GET carry. */
 const MAX_GET_QUERY_BYTES = 2048;
 
@@ -187,6 +200,9 @@ const MOBILE_SOUND_FIELDS = 'id,title,web_url,transcript';
 /** `/sounds` and `/texts` assets; `content` is the asset URL. */
 const MEDIA_FIELDS = 'id,title,type,content';
 
+/** `/images` records: only the source width, which sizes the constructed IIIF URLs. */
+const IMAGE_FIELDS = 'id,width';
+
 /** Never a section's `content`: HTML of up to 271,554 characters on the longest one measured. */
 const PUBLICATION_SECTION_FIELDS = 'id,title,web_url,publication_title';
 
@@ -262,6 +278,9 @@ export interface ArtworkSearchResult {
 
 /** One artwork from the `ids=` batch route, with the ids of the records it links to. */
 export interface ArtworkBatchEntry {
+  /** `/images` uuids of the alternate images, in the order of `detail.alt_images`. */
+  alt_image_ids: string[];
+  /** The record; its `alt_images` are built without a width, as for a source 843 px or wider. */
   detail: ArtworkDetail;
   /** `/sections` ids; some pass 2^32. */
   section_ids: number[];
@@ -274,6 +293,8 @@ export interface ArtworkBatchEntry {
 export interface ArtworkBatchResult {
   /** Found records, in request order. */
   entries: ArtworkBatchEntry[];
+  /** The IIIF base every image URL of the batch is built on. */
+  iiif_url: string;
   license_text: string;
   /** Requested ids the API did not return, in request order. */
   missing_ids: number[];
@@ -296,6 +317,12 @@ export interface TextBatchResult {
   license_text: string;
   /** Found text assets with a content URL, in request order. */
   texts: RelatedMedia[];
+}
+
+export interface ImageWidthBatchResult {
+  /** Found images with a usable width, in request order. */
+  images: ImageWidth[];
+  license_text: string;
 }
 
 export interface AgentSearchParams {
@@ -397,9 +424,24 @@ interface TimeLimits {
   maxWaitMs: number;
 }
 
+/** A request every concurrent caller of one URL shares until it settles. */
+interface InFlight {
+  /** Aborted when the last caller waiting on the request leaves. */
+  readonly controller: AbortController;
+  /** When the request's own deadline passes, in epoch milliseconds. */
+  readonly deadlineAt: number;
+  readonly href: string;
+  readonly path: string;
+  /** The body once it is cached and this entry removed, or the classified failure. */
+  readonly settled: Promise<FetchedBody<unknown>>;
+  waiters: number;
+}
+
 export class AicService {
   readonly #cache: ResponseCache;
   readonly #fetch: FetchFn;
+  /** Requests in flight by cache key, so a concurrent caller joins one rather than sending its own. */
+  readonly #inFlight = new Map<string, InFlight>();
   readonly #pacer: Pacer;
   readonly #retry: { baseDelayMs: number; deadlineMs: number; maxRetries: number };
   readonly #userAgent: string;
@@ -477,11 +519,13 @@ export class AicService {
     const iiifUrl = iiifBase(batch.envelope);
     return {
       entries: batch.found.map((raw) => ({
+        alt_image_ids: altImageIds(raw),
         detail: toArtworkDetail(raw, iiifUrl),
         section_ids: integerList(raw.section_ids).filter(Number.isSafeInteger),
         sound_ids: stringList(raw.sound_ids),
         text_ids: stringList(raw.text_ids),
       })),
+      iiif_url: iiifUrl,
       license_text: licenseText(batch.envelope),
       missing_ids: batch.missing_ids,
     };
@@ -532,6 +576,23 @@ export class AicService {
       ctx,
     );
     return { license_text, texts: items };
+  }
+
+  /**
+   * Source widths of up to 100 `/images` uuids, reordered to request order; unknown uuids and
+   * images without a usable width are dropped. The artwork records carry no alternate's width.
+   */
+  async getImageWidths(ids: readonly string[], ctx: Context): Promise<ImageWidthBatchResult> {
+    const { items, license_text } = await this.#searchByIds(
+      '/images/search',
+      ids,
+      IMAGE_FIELDS,
+      StringIdListingSchema,
+      toImageWidth,
+      ctx,
+      IMAGE_WIDTHS_MAX_WAIT_MS,
+    );
+    return { images: items, license_text };
   }
 
   /** Agent names must match all search words except common English words the index ignores. */
@@ -765,7 +826,7 @@ export class AicService {
   /**
    * One search for the records of `path` whose `id` is among `ids` (at most 100, the page maximum),
    * which an artwork links to. `items` comes back in `ids` order, without the ids the API does not
-   * have and the records `normalize` rejects.
+   * have and the records `normalize` rejects. It waits at most `maxWaitMs` for a request slot.
    */
   async #searchByIds<Id extends number | string, Item extends { id: Id }>(
     path: string,
@@ -774,6 +835,7 @@ export class AicService {
     schema: z.ZodType<RawEnvelope & { data: { id: Id }[] }>,
     normalize: (raw: { id: Id }) => Item | undefined,
     ctx: Context,
+    maxWaitMs = LINKED_LOAD_MAX_WAIT_MS,
   ): Promise<{ items: Item[]; license_text: string }> {
     const envelope = await this.#search(
       path,
@@ -781,7 +843,7 @@ export class AicService {
       schema,
       TTL_MS.record,
       ctx,
-      { maxWaitMs: LINKED_LOAD_MAX_WAIT_MS },
+      { maxWaitMs },
     );
     const byId = new Map<Id, Item>();
     for (const raw of envelope.data) {
@@ -849,6 +911,11 @@ export class AicService {
    * linked records passes `maxWaitMs`. Each attempt's body is parsed with
    * `schema`, and only a body that matches it is cached. Every URL has one
    * reader and so one schema, so a cache hit is read back without parsing again.
+   *
+   * Concurrent callers of one URL share one request: the first starts it under
+   * its own limits, and a caller that arrives while it is in flight waits on it
+   * (`#wait`) instead of sending another. A joined caller, like a cache hit,
+   * reads its own copy of the body back without parsing it again.
    */
   async #request<T>(
     path: string,
@@ -874,12 +941,25 @@ export class AicService {
       return JSON.parse(cached) as T;
     }
 
+    ctx.signal.throwIfAborted();
+    const inFlight = this.#inFlight.get(href);
+    if (inFlight) {
+      // Process log only, as for a cache hit.
+      logger.debug('Art Institute API request joined', withExtra(ctx, { path }));
+      const fetched = await this.#wait(inFlight, inFlight.settled, deadlineMs, ctx.signal);
+      // A copy, as a cache hit is, so what one caller does to its result reaches no other.
+      return JSON.parse(fetched.text) as T;
+    }
+
     const headers = { Accept: 'application/json', 'AIC-User-Agent': this.#userAgent };
     const limits = { deadlineMs, maxWaitMs };
-    const fetched =
+    const controller = new AbortController();
+    // Read before the retry loop arms its clock, so it never falls after the request's real deadline.
+    const deadlineAt = Date.now() + deadlineMs;
+    const fetching =
       postBody === undefined || queryBytes(params) <= MAX_GET_QUERY_BYTES
-        ? await this.#fetchResilient(href, { headers }, path, schema, limits, ctx)
-        : await this.#fetchResilient(
+        ? this.#fetchResilient(href, { headers }, path, schema, limits, controller.signal, ctx)
+        : this.#fetchResilient(
             `${API_BASE_URL}${path}`,
             {
               method: 'POST',
@@ -889,17 +969,104 @@ export class AicService {
             path,
             schema,
             limits,
+            controller.signal,
             ctx,
           );
-    this.#cache.set(href, fetched.text, fetched.bytes, ttlMs);
-    return fetched.body;
+    const settled = fetching.then(
+      (fetched) => {
+        // One synchronous step, so a caller finds either the entry or the cached body.
+        this.#release(entry);
+        this.#cache.set(href, fetched.text, fetched.bytes, ttlMs);
+        return fetched;
+      },
+      (error: unknown) => {
+        // Never cached: the next caller sends the request again.
+        this.#release(entry);
+        throw error;
+      },
+    );
+    const entry: InFlight = { controller, deadlineAt, href, path, settled, waiters: 0 };
+    this.#inFlight.set(href, entry);
+    return (await this.#wait(entry, settled, deadlineMs, ctx.signal)).body;
+  }
+
+  /**
+   * One caller's wait on a shared request. It settles with the request, or ends
+   * early for this caller alone: with its own `signal.reason` when cancelled, or
+   * with a `Timeout` when its own deadline passes first, which only a joiner whose
+   * deadline ends before the request's can meet (a later chunk of an ids listing).
+   * A joiner takes no pacer slot, so a linked load's `maxWaitMs` does not bound it.
+   * The last caller to leave removes the entry, then aborts the request, which
+   * leaves the pacer's queue or stops its fetch.
+   */
+  #wait<B>(
+    entry: InFlight,
+    settled: Promise<B>,
+    deadlineMs: number,
+    signal: AbortSignal,
+  ): Promise<B> {
+    const { promise, resolve, reject } = Promise.withResolvers<B>();
+    const joinedAt = Date.now();
+    const done = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const stop = () => {
+      done.abort();
+      clearTimeout(timer);
+    };
+    const leave = (reason: unknown) => {
+      stop();
+      reject(reason);
+      entry.waiters -= 1;
+      if (entry.waiters > 0) return;
+      // Removed first, so no caller joins a request that is being aborted.
+      this.#release(entry);
+      entry.controller.abort(reason);
+    };
+    entry.waiters += 1;
+    signal.addEventListener('abort', () => leave(signal.reason), {
+      once: true,
+      signal: done.signal,
+    });
+    if (joinedAt + deadlineMs < entry.deadlineAt) {
+      timer = setTimeout(
+        () =>
+          leave(
+            timeout(`AicService ${entry.path} exceeded its ${deadlineMs}ms retry deadline.`, {
+              reason: 'retry_deadline_exceeded',
+              deadlineMs,
+              elapsedMs: Date.now() - joinedAt,
+            }),
+          ),
+        deadlineMs,
+      );
+    }
+    settled.then(
+      (value) => {
+        stop();
+        resolve(value);
+      },
+      (error: unknown) => {
+        stop();
+        reject(error);
+      },
+    );
+    // The first attempt can start, and the signal abort, before the listener above existed.
+    if (signal.aborted) leave(signal.reason);
+    return promise;
+  }
+
+  /** Forgets `entry` unless a later request for its URL has already replaced it. */
+  #release(entry: InFlight): void {
+    if (this.#inFlight.get(entry.href) === entry) this.#inFlight.delete(entry.href);
   }
 
   /**
    * Retry outside, pacer inside: every attempt is re-paced and its queue time is
    * charged to the deadline. A pacer shed (the attempt could not start within
    * `maxWaitMs` or what remains of the deadline) is not retried and leaves as
-   * `rate_limited` so the calling tool's recovery applies.
+   * `rate_limited` so the calling tool's recovery applies. The loop runs on
+   * `signal`, the shared request's own, so no one caller's cancellation stops it;
+   * `ctx` is the starting caller's, which its retry and schema log lines name.
    */
   async #fetchResilient<T>(
     target: string,
@@ -907,6 +1074,7 @@ export class AicService {
     path: string,
     schema: z.ZodType<T>,
     { deadlineMs, maxWaitMs }: TimeLimits,
+    signal: AbortSignal,
     ctx: Context,
   ): Promise<FetchedBody<T>> {
     try {
@@ -920,7 +1088,7 @@ export class AicService {
         {
           operation: `AicService ${path}`,
           context: ctx,
-          signal: ctx.signal,
+          signal,
           maxRetries: this.#retry.maxRetries,
           baseDelayMs: this.#retry.baseDelayMs,
           maxDelayMs: 15_000,
@@ -1171,10 +1339,10 @@ function rankingParam(query: string | undefined): { q?: string } {
 
 /**
  * The `simple_query_string` must clause. Over every field (no `fields`) it
- * sends the query without its stop words and lone punctuation or symbol words
- * (`withoutStopWords`), which the keyword fields would hold as required terms
- * no record carries; named text fields drop both on their own, so a query
- * with `fields` goes as typed.
+ * sends the query without its stop words and lone punctuation or symbol words,
+ * a word beside a parenthesis included (`withoutStopWords`), which the keyword
+ * fields would hold as required terms no record carries; named text fields
+ * drop both on their own, so a query with `fields` goes as typed.
  */
 function simpleQuery(query: string, fields?: readonly string[]): Record<string, unknown> {
   return {
@@ -1252,9 +1420,10 @@ const HAS_SOUND = { exists: { field: 'sound_ids' } };
 function artworkFilters(params: ArtworkSearchParams): unknown[] {
   const filter: unknown[] = [];
   if (params.artist) {
-    // The index ignores only a trailing stop word in artist_titles (`the Monet` matches nothing).
+    // artist_titles requires a leading or inner stop word and ignores a trailing one, so the clause
+    // keeps the ones a credit holds (`Will Wilson`, the initial `A.`) and drops the rest (`the Monet`).
     filter.push({
-      match: { artist_titles: { query: withoutStopWords(params.artist), operator: 'and' } },
+      match: { artist_titles: { query: artistMatchText(params.artist), operator: 'and' } },
     });
   }
   if (params.artist_id !== undefined) filter.push({ term: { artist_ids: params.artist_id } });
@@ -1409,12 +1578,9 @@ function toArtworkSummary(raw: RawArtwork, iiifUrl: string): ArtworkSummary {
 function toArtworkDetail(raw: RawArtwork, iiifUrl: string): ArtworkDetail {
   const summary = toArtworkSummary(raw, iiifUrl);
   const altTitles = stringList(raw.alt_titles).map((title) => htmlField(title) ?? title);
-  const altImages = stringList(raw.alt_image_ids).flatMap((value) => {
-    const imageId = iiifImageId(value);
-    return imageId === undefined
-      ? []
-      : [iiifImageLinks(iiifUrl, imageId, summary.is_public_domain)];
-  });
+  const altImages = altImageIds(raw).map((imageId) =>
+    iiifImageLinks(iiifUrl, imageId, summary.is_public_domain),
+  );
   return {
     ...summary,
     ...definedOnly({
@@ -1444,6 +1610,17 @@ function toArtworkDetail(raw: RawArtwork, iiifUrl: string): ArtworkDetail {
     techniques: stringList(raw.technique_titles),
     themes: stringList(raw.theme_titles),
   };
+}
+
+/** The record's uuid-shaped alternate image ids, in record order; anything else builds no URL. */
+function altImageIds(raw: RawArtwork): string[] {
+  return stringList(raw.alt_image_ids).flatMap((value) => iiifImageId(value) ?? []);
+}
+
+/** An image's width; one without a usable width is dropped, so its width stays unknown. */
+function toImageWidth(raw: RawImage): ImageWidth | undefined {
+  const width = sourceWidth(raw.width);
+  return width === undefined ? undefined : { id: raw.id, width };
 }
 
 function toRelatedMedia(raw: RawMediaAsset): RelatedMedia | undefined {
@@ -1522,7 +1699,7 @@ function toExhibition(raw: RawExhibition, iiifUrl: string, includeTitles: boolea
       gallery: nonEmpty(raw.gallery_title),
       summary: htmlField(raw.short_description),
       web_url: httpUrl(raw.web_url),
-      image_url: imageId ? iiifImageUrl(iiifUrl, imageId, 843) : httpUrl(raw.image_url),
+      image_url: imageId ? iiifImageUrl(iiifUrl, imageId, DISPLAY_WIDTH) : httpUrl(raw.image_url),
       is_featured: typeof raw.is_featured === 'boolean' ? raw.is_featured : undefined,
     }),
     artwork_count: artworks.length,

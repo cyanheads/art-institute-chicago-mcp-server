@@ -347,8 +347,8 @@ export function artworkRecord(
     alt_image_ids: [],
     thumbnail: {
       lqip: 'data:image/gif;base64,R0lGODlhBQAEAPQAAA==',
-      width: 100,
-      height: 80,
+      width: 3000,
+      height: 2400,
       alt_text: 'A synthetic landscape',
     },
     sound_ids: [],
@@ -406,6 +406,16 @@ export function textRecord(uuid: string, overrides: Record<string, unknown> = {}
     content: `https://www.artic.edu/assets/${uuid}`,
     ...overrides,
   };
+}
+
+/** An `/images` record's size fields; the API sends `width` and `height` as integers. */
+export function imageRecord(uuid: string, width: unknown, overrides: Record<string, unknown> = {}) {
+  return { id: uuid, width, ...overrides };
+}
+
+/** A deterministic uuid-shaped alternate image id, distinct from every sound and text id. */
+export function imageUuid(n: number): string {
+  return `00000000-0000-6000-8000-${String(n).padStart(12, '0')}`;
 }
 
 /** A `/sections` record's link fields, with the title's non-breaking space run the API sends. */

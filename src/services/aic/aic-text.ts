@@ -578,8 +578,22 @@ export function manifestUrl(id: number): string {
   return `${API_BASE_URL}/artworks/${id}/manifest.json`;
 }
 
+/** The museum's display width in px, which `url` requests of any source at least that wide. */
+export const DISPLAY_WIDTH = 843;
+
+/** The width in px `url_large` requests, twice the display width. */
+const LARGE_WIDTH = 1686;
+
+/** How a notice says what `url` asks for on an image whose width is unknown. */
+export const UNSIZED_URL = `requests ${DISPLAY_WIDTH} px, which the museum refuses for a source narrower than that`;
+
+/** {@link UNSIZED_URL} for a notice naming `images` images: `its url …` for one, `the url of each …` for more. */
+export function unsizedUrlClause(images: number): string {
+  return `${images === 1 ? 'its url' : 'the url of each'} ${UNSIZED_URL}`;
+}
+
 /** IIIF image URL scaled to `width` pixels wide. */
-export function iiifImageUrl(iiifUrl: string, imageId: string, width: 843 | 1686): string {
+export function iiifImageUrl(iiifUrl: string, imageId: string, width: number): string {
   return `${iiifUrl}/${imageId}/full/${width},/0/default.jpg`;
 }
 
@@ -588,26 +602,39 @@ export function iiifInfoUrl(iiifUrl: string, imageId: string): string {
   return `${iiifUrl}/${imageId}/info.json`;
 }
 
+/** A source image width the IIIF server can be asked for: a positive safe integer; anything else is unknown. */
+export function sourceWidth(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
 /**
- * The constructed URLs of one image: the 843px display URL for any image, the
- * 1686px URL only for public-domain works (in-copyright requests redirect), and
- * the IIIF `info.json`.
+ * The constructed URLs of one image and its IIIF `info.json`. The IIIF server
+ * refuses a size above the source (403), so `url` asks for the display width or
+ * the source width when that is narrower; it never upscales, so `url_large` is
+ * built only for a public-domain source at least 1686 px wide (in-copyright
+ * requests redirect). An unknown width builds both as for a wide source.
  */
 export function iiifImageLinks(
   iiifUrl: string,
   imageId: string,
   isPublicDomain: boolean,
+  width?: number,
 ): AltImage {
+  const known = sourceWidth(width);
   return {
-    url: iiifImageUrl(iiifUrl, imageId, 843),
-    ...(isPublicDomain && { url_large: iiifImageUrl(iiifUrl, imageId, 1686) }),
+    url: iiifImageUrl(iiifUrl, imageId, Math.min(DISPLAY_WIDTH, known ?? DISPLAY_WIDTH)),
+    ...(isPublicDomain &&
+      (known ?? LARGE_WIDTH) >= LARGE_WIDTH && {
+        url_large: iiifImageUrl(iiifUrl, imageId, LARGE_WIDTH),
+      }),
     iiif_info_url: iiifInfoUrl(iiifUrl, imageId),
   };
 }
 
 /**
- * The primary image of an artwork: its image links and the reuse status. The
- * base64 `lqip` thumbnail is never carried.
+ * The primary image of an artwork: its image links, sized by the thumbnail's
+ * width (the source's), and the reuse status. The base64 `lqip` thumbnail is
+ * never carried.
  */
 export function buildImage(
   iiifUrl: string,
@@ -621,7 +648,7 @@ export function buildImage(
   const width = finiteNumber(thumbnail?.width);
   const height = finiteNumber(thumbnail?.height);
   return {
-    ...iiifImageLinks(iiifUrl, imageId, isPublicDomain),
+    ...iiifImageLinks(iiifUrl, imageId, isPublicDomain, width),
     ...(altText !== undefined && { alt_text: altText }),
     ...(width !== undefined && { width }),
     ...(height !== undefined && { height }),
@@ -696,16 +723,26 @@ const STOP_WORDS = new Set([
 
 /**
  * A query split the way `simple_query_string` reads it: a `"`-quoted phrase (an
- * unterminated quote runs to the end), a word, or a run of the parser's
- * whitespace (space, tab, CR, LF).
+ * unterminated quote runs to the end), `(` or `)`, a word, or a run of the
+ * parser's whitespace (space, tab, CR, LF). The parser ends a word at a
+ * parenthesis, so `(The` holds the word `The` and `Patchett),` the word `,`.
  */
-const QUERY_TOKENS = /"[^"]*(?:"|$)|[^ \t\n\r"]+|[ \t\n\r]+/g;
+const QUERY_TOKENS = /"[^"]*(?:"|$)|[()]|[^ \t\n\r"()]+|[ \t\n\r]+/g;
+
+/**
+ * A name split into its words as typed: a `"`-quoted phrase, a word, or a run of
+ * whitespace. A `match` clause reads no query syntax, so a parenthesis stays in
+ * the word it touches.
+ */
+const NAME_WORDS = /"[^"]*(?:"|$)|[^ \t\n\r"]+|[ \t\n\r]+/g;
 
 /** A word that is letters, then optionally `'s` or `’s`, then optionally trailing `,;:.!?`. */
 const STOP_WORD_FORM = /^([a-z]+)(?:['’]s)?[,;:.!?]*$/i;
 
-const isStopWord = (token: string) =>
-  STOP_WORDS.has(STOP_WORD_FORM.exec(token)?.[1]?.toLowerCase() ?? '');
+/** The letters of a `STOP_WORD_FORM` word, lowercased (`The,` reads `the`, `A.` reads `a`). */
+const stopWordBase = (token: string) => STOP_WORD_FORM.exec(token)?.[1]?.toLowerCase();
+
+const isStopWord = (token: string) => STOP_WORDS.has(stopWordBase(token) ?? '');
 
 const isQueryWhitespace = (token: string | undefined) => /^[ \t\n\r]/.test(token ?? '');
 
@@ -753,15 +790,16 @@ export function classifyQuery(query: string): 'terms' | 'match_all' | 'no_terms'
 }
 
 /**
- * `tokens` without each token `drop` selects, each with the whitespace after it
- * (or, at the end, before it), when a term remains; else `tokens` as given.
+ * `tokens` without each token `drop` selects, by the token and its index, each
+ * with the whitespace after it (or, at the end, before it), when a term remains;
+ * else `tokens` as given.
  */
-function leaveOut(tokens: string[], drop: (token: string) => boolean): string[] {
+function leaveOut(tokens: string[], drop: (token: string, index: number) => boolean): string[] {
   const kept: string[] = [];
   let dropped = false;
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index] ?? '';
-    if (!drop(token)) {
+    if (!drop(token, index)) {
       kept.push(token);
       continue;
     }
@@ -781,7 +819,9 @@ function leaveOut(tokens: string[], drop: (token: string) => boolean): string[] 
  * outside a quoted phrase (`&`, `/`, `—`, `-*`; see `queryTokenKind`) is left
  * out, then each word that is a stop word, ignoring case, trailing `,;:.!?`, and a
  * trailing `'s` or `’s`; each goes with the whitespace after it (or, at the
- * end, before it), and each step applies only when a term remains. Phrases,
+ * end, before it), and each step applies only when a term remains. A word ends
+ * at a parenthesis as the parser's does (`QUERY_TOKENS`), and the parentheses
+ * stay: `(Jean Patchett), New York` sends `(Jean Patchett)New York`. Phrases,
  * syntax words, and words carrying an operator (`-the`, `the*`, `monet|the`)
  * stay as typed, so a query of stop words alone, of stop words and syntax
  * (`the | a`), or with no term at all (`&`, `*`) is returned unchanged.
@@ -789,6 +829,33 @@ function leaveOut(tokens: string[], drop: (token: string) => boolean): string[] 
 export function withoutStopWords(query: string): string {
   const tokens = query.match(QUERY_TOKENS) ?? [];
   return leaveOut(leaveOut(tokens, isNoiseWord), isStopWord).join('');
+}
+
+/** Articles a credit seldom starts with, left out as a bare first word (`the Monet`). */
+const LEADING_ARTICLES = new Set(['the', 'a', 'an']);
+
+/**
+ * The text an `artist` match clause sends. `artist_titles` requires a leading or
+ * inner stop word and ignores a trailing one, so a stop word the credit holds
+ * narrows the match to that credit (`Will Wilson` 1 work, `Wilson` 138) and one
+ * it lacks empties it (`the Monet` matched nothing). The name is split into its
+ * words as typed, periods included (`NAME_WORDS`), and its noise words are left
+ * out as `withoutStopWords` leaves them. Then the first word goes only when it is
+ * a bare `the`, `a`, or `an`, and a later word only when it is a stop word other
+ * than the initial `a` or `A.`; each goes with the whitespace after it (or, at
+ * the end, before it). A name of stop words alone keeps them. The cost: a credit
+ * that holds a dropped word matches every credit sharing its other words (`The
+ * Moros` 13 works for its 2, `Pond and Pond` 20 for 2).
+ */
+export function artistMatchText(name: string): string {
+  const words = leaveOut(name.match(NAME_WORDS) ?? [], isNoiseWord);
+  if (!words.some((word) => isTerm(word) && !isStopWord(word))) return words.join('');
+  const first = words.findIndex((word) => !isQueryWhitespace(word));
+  return leaveOut(words, (word, index) => {
+    const base = stopWordBase(word);
+    if (base === undefined || !STOP_WORDS.has(base)) return false;
+    return index === first ? LEADING_ARTICLES.has(base) && !word.includes('.') : base !== 'a';
+  }).join('');
 }
 
 // --- Vocabulary routing ------------------------------------------------------

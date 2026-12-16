@@ -2,14 +2,17 @@
  * @fileoverview Builds `artic_get_artworks` records: the `ids=` batch fetch
  * (primary — its failure fails the call) and the records the artworks link to:
  * `/sounds` and `/texts` media and `/sections` publication links (secondary —
- * each kind's failure degrades to records without it). Shared by the
+ * each kind's failure degrades to records without it), and the `/images` widths
+ * that size the alternate images' URLs (secondary, loaded whether or not related
+ * media is requested — a failure leaves the alternates at 843 px). Shared by the
  * `artic_get_artworks` tool and the `artic://artworks/{id}` resource.
  * @module services/aic/artwork-records
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
 import { type ArtworkBatchEntry, getAicService } from './aic-service.js';
-import type { ArtworkDetail, ArtworkSection } from './types.js';
+import { iiifImageLinks, sourceWidth, UNSIZED_URL, unsizedUrlClause } from './aic-text.js';
+import type { ArtworkDetail, ArtworkSection, ImageWidth } from './types.js';
 
 /** Sections returned when the caller names none. */
 export const DEFAULT_SECTIONS: readonly ArtworkSection[] = ['description', 'provenance'];
@@ -54,18 +57,36 @@ export interface ArtworkRecordsResult {
   publication_license_text?: string;
 }
 
-/** Fetch the first 100 of `ids` whole and attach the records they link to. */
+/** Fetch the first 100 of `ids` whole, size their alternate images, and attach the records they link to. */
 export async function loadArtworkRecords(
   request: ArtworkRecordsRequest,
   ctx: Context,
 ): Promise<ArtworkRecordsResult> {
   const attemptedIds = request.ids.slice(0, MAX_ARTWORK_IDS);
   const deferredIds = request.ids.slice(MAX_ARTWORK_IDS);
-  const batch = await getAicService().getArtworks(attemptedIds, request.sections, ctx);
-  const linked = request.include_related_media
-    ? await attachLinkedRecords(batch.entries, ctx)
-    : undefined;
-  const artworks = linked?.artworks ?? batch.entries.map((entry) => entry.detail);
+  const service = getAicService();
+  const batch = await service.getArtworks(attemptedIds, request.sections, ctx);
+  /**
+   * Every alternate's url needs its width, so the widths load whether or not related media does.
+   * It joins the pacer's queue after the linked kinds: each load ahead of them would spend one
+   * start gap of the margin their wait keeps over a rate-limit cooldown, so one 429 would cost a
+   * record its publication sections too. Queued last, it is the one a full queue drops first, and
+   * its alternates keep the 843 px url.
+   */
+  const [linked, widths] = await Promise.all([
+    request.include_related_media ? attachLinkedRecords(batch.entries, ctx) : undefined,
+    loadLinked(batch.entries, ctx, {
+      kind: 'alternate image widths',
+      idsOf: (entry) => entry.alt_image_ids,
+      load: async (ids) => {
+        const { images: items, license_text } = await service.getImageWidths(ids, ctx);
+        return { items, license_text };
+      },
+    }),
+  ]);
+  const artworks = batch.entries.map((entry, index) =>
+    withAlternateWidths(linked?.artworks[index] ?? entry.detail, entry, batch.iiif_url, widths),
+  );
 
   const notices: string[] = [];
   if (batch.entries.length === 0) {
@@ -81,6 +102,7 @@ export async function loadArtworkRecords(
     );
   }
   if (linked) notices.push(...linked.notices);
+  notices.push(...unsizedImageNotices(batch.entries, widths));
 
   const hasDescription = artworks.some(
     (artwork) => artwork.description !== undefined || artwork.short_description !== undefined,
@@ -99,6 +121,90 @@ export async function loadArtworkRecords(
         }
       : {}),
   };
+}
+
+/**
+ * The record with its alternates rebuilt at their loaded widths, in `alt_image_ids` order. An
+ * alternate whose width did not load keeps what the batch built: the 843 px url, and url_large on
+ * a public-domain work.
+ */
+function withAlternateWidths(
+  artwork: ArtworkDetail,
+  entry: ArtworkBatchEntry,
+  iiifUrl: string,
+  widths: LinkedItems<ImageWidth>,
+): ArtworkDetail {
+  if (entry.alt_image_ids.length === 0) return artwork;
+  const widthOf = new Map(widths.itemsOf(entry).map((image) => [image.id, image.width]));
+  return {
+    ...artwork,
+    alt_images: entry.alt_image_ids.map((id) =>
+      iiifImageLinks(iiifUrl, id, artwork.is_public_domain, widthOf.get(id)),
+    ),
+  };
+}
+
+/** `alternate image 2` or `alternate images 2 and 3`, numbered by position in `alt_images`. */
+function alternatesAt(positions: readonly number[]): string {
+  const noun = positions.length === 1 ? 'alternate image' : 'alternate images';
+  return `${noun} ${KIND_LIST.format(positions.map(String))}`;
+}
+
+/**
+ * Notices naming the images whose url stayed at 843 px because their width is unknown: every
+ * alternate when the widths could not load, then the alternates past the cap, then the images the
+ * museum records no width for (an alternate `/images` did not return with one, or a primary
+ * image whose thumbnail carries none).
+ */
+function unsizedImageNotices(
+  entries: readonly ArtworkBatchEntry[],
+  widths: LinkedItems<ImageWidth>,
+): string[] {
+  const failed: number[] = [];
+  const capped: string[] = [];
+  const unrecorded: string[] = [];
+  let cappedImages = 0;
+  let unrecordedImages = 0;
+  for (const entry of entries) {
+    const { id, image } = entry.detail;
+    const pastCap: number[] = [];
+    const missing: number[] = [];
+    if (widths.failed && entry.alt_image_ids.length > 0) {
+      failed.push(id);
+    } else {
+      const sized = new Set(widths.itemsOf(entry).map((item) => item.id));
+      for (const [index, imageId] of entry.alt_image_ids.entries()) {
+        if (!sized.has(imageId)) (widths.pastCap.has(imageId) ? pastCap : missing).push(index + 1);
+      }
+    }
+    if (pastCap.length > 0) capped.push(`${alternatesAt(pastCap)} of artwork ${id}`);
+    cappedImages += pastCap.length;
+    const primaryUnsized = image !== undefined && sourceWidth(image.width) === undefined;
+    const parts = [
+      ...(primaryUnsized ? ['the primary image'] : []),
+      ...(missing.length > 0 ? [alternatesAt(missing)] : []),
+    ];
+    if (parts.length > 0) unrecorded.push(`${KIND_LIST.format(parts)} of artwork ${id}`);
+    unrecordedImages += (primaryUnsized ? 1 : 0) + missing.length;
+  }
+
+  const notices: string[] = [];
+  if (failed.length > 0) {
+    notices.push(
+      `The alternate image widths could not be loaded for artwork ${failed.join(', ')}; the url of each of their alternate images ${UNSIZED_URL}. Call artic_get_artworks again to retry.`,
+    );
+  }
+  if (capped.length > 0) {
+    notices.push(
+      `Alternate image widths load for ${MAX_RELATED_MEDIA} images per call, which leaves ${KIND_LIST.format(capped)} unsized; ${unsizedUrlClause(cappedImages)}. Call artic_get_artworks with fewer ids to size them.`,
+    );
+  }
+  if (unrecorded.length > 0) {
+    notices.push(
+      `No width is recorded for ${KIND_LIST.format(unrecorded)}; ${unsizedUrlClause(unrecordedImages)}.`,
+    );
+  }
+  return notices;
 }
 
 interface LinkedRecordsResult {
@@ -193,7 +299,7 @@ interface LinkedKind<Id, Item> {
   load: (ids: readonly Id[]) => Promise<{ items: readonly Item[]; license_text: string }>;
 }
 
-interface LinkedItems<Item> {
+interface LinkedItems<Item extends { id: unknown }> {
   /** Ids of records missing some or all of their items past the cap, in request order. */
   capped: number[];
   /** The load failed, so no record has items of this kind. */
@@ -203,6 +309,8 @@ interface LinkedItems<Item> {
   kind: string;
   /** The kind's license statement; empty when nothing was loaded. */
   license_text: string;
+  /** Linked ids past the cap, never requested. */
+  pastCap: ReadonlySet<Item['id']>;
 }
 
 /**
@@ -222,6 +330,7 @@ async function loadLinked<Id extends number | string, Item extends { id: Id }>(
     itemsOf: () => [],
     kind,
     license_text: '',
+    pastCap: new Set(),
   };
   if (union.length === 0) return none;
 
@@ -245,5 +354,6 @@ async function loadLinked<Id extends number | string, Item extends { id: Id }>(
       .map((entry) => entry.detail.id),
     itemsOf: (entry) => idsOf(entry).flatMap((id) => byId.get(id) ?? []),
     license_text: batch.license_text,
+    pastCap,
   };
 }

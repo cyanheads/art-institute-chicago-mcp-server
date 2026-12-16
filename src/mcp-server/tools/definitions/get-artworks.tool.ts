@@ -73,19 +73,21 @@ const ArtworkRecordSchema = z
             url: z
               .string()
               .describe(
-                'IIIF image 843 px wide; present for every alternate, public domain or not.',
+                'IIIF image 843 px wide, or the source width when the source is narrower; present for every alternate, public domain or not.',
               ),
             url_large: z
               .string()
               .optional()
-              .describe('IIIF image 1686 px wide; present only for public-domain works.'),
+              .describe(
+                'IIIF image requested 1686 px wide; present only for public-domain works whose source is at least 1686 px wide or of unknown width. The museum may redirect it to the 843 px url.',
+              ),
             iiif_info_url: z.string().describe('IIIF info.json URL for the image.'),
           })
           .describe('One alternate image.'),
       )
       .optional()
       .describe(
-        'Alternate images (other views, details), present whether or not the work has a primary image. Reusable only when is_public_domain is true.',
+        'Alternate images (other views, details), present whether or not the work has a primary image. Their widths load in one extra request per call, sent whether or not include_related_media is set. Reusable only when is_public_domain is true.',
       ),
     description: z
       .string()
@@ -296,7 +298,7 @@ export const getArtworks = tool('artic_get_artworks', {
       .string()
       .optional()
       .describe(
-        'Guidance when ids are missing or deferred, or when linked sound recordings, publication sections, or text documents were capped or could not load.',
+        'Guidance when ids are missing or deferred, when linked sound recordings, publication sections, or text documents were capped or could not load, or when an image width is unknown, so its url requests 843 px.',
       ),
   },
   errors: [

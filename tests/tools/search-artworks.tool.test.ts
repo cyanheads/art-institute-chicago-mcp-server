@@ -682,7 +682,14 @@ describe('artic_search_artworks request', () => {
   it.each([
     ['stop words alone', 'The', 'The'],
     ['two stop words alone', 'of the', 'of the'],
+    ['stop words alone, led by one the index requires', 'Will the', 'Will the'],
     ['a quoted name', '"the Monet"', '"the Monet"'],
+    // A match clause reads no parentheses, so a word beside one is the word the credit holds.
+    [
+      'a stop word beside a parenthesis',
+      'Pieter Bruegel (the Elder),',
+      'Pieter Bruegel (the Elder),',
+    ],
   ])('sends an artist of %s as typed', async (_name, artist, sent) => {
     const fetchFake = emptyResults();
     await search({ artist });
@@ -691,10 +698,12 @@ describe('artic_search_artworks request', () => {
     ]);
   });
 
-  // The museum's analyzer ignores only a trailing stop word in artist_titles: `the Monet` matched
-  // nothing while `Monet the` matched Monet's 46 works, so the name goes without its stop words.
+  // The museum's analyzer requires a leading or inner stop word in artist_titles and ignores a
+  // trailing one: `the Monet` matched nothing while `Monet the` matched Monet's 46 works. A leading
+  // article and later stop words go; a leading `Will` and the initial `A` stay, since a credit
+  // holding them (`Will Wilson`, `Kenneth A. Schroeder`) matches only its own works with them.
   it.each([
-    ['a leading stop word', 'the Monet', 'Monet'],
+    ['a leading article', 'the Monet', 'Monet'],
     ['a stop word inside the name', 'Claude the Monet', 'Claude Monet'],
     ['a credited stop word', 'Master of Palanquinos', 'Master Palanquinos'],
     ['a trailing stop word', 'Monet the', 'Monet'],
@@ -704,6 +713,19 @@ describe('artic_search_artworks request', () => {
     await search({ artist });
     expect(filtersOf(fetchFake)).toEqual([
       { match: { artist_titles: { query: sent, operator: 'and' } } },
+    ]);
+  });
+
+  it.each([
+    ['a leading Will', 'Will Wilson'],
+    ['a leading initial A.', 'A. Carter'],
+    ['a middle initial A.', 'Kenneth A. Schroeder'],
+    ['an inner initial A without its period', 'Master W A H'],
+  ])('keeps %s in the artist match', async (_name, artist) => {
+    const fetchFake = emptyResults();
+    await search({ artist });
+    expect(filtersOf(fetchFake)).toEqual([
+      { match: { artist_titles: { query: artist, operator: 'and' } } },
     ]);
   });
 
@@ -921,7 +943,7 @@ describe('artic_search_artworks acquisition_year', () => {
   it('describes artist stop words and the unrecorded-year route on the acquired bounds', () => {
     const shape = searchArtworks.input.shape;
     expect(shape.artist.description).toContain(
-      'The museum ignores common English stop words such as the and of. All remaining words must match.',
+      'All words must match except punctuation standing alone, a leading The, A, or An, and common English stop words such as of and the after the first word; any other first word (Will Wilson) and the initial A or A. (William A. Davis) stay in the match.',
     );
     for (const bound of [shape.acquired_from, shape.acquired_to]) {
       expect(bound.description).toContain(
@@ -1755,12 +1777,48 @@ describe('artic_search_artworks rows', () => {
         url_large: `${IIIF_URL}/${IMAGE_ID}/full/1686,/0/default.jpg`,
         iiif_info_url: `${IIIF_URL}/${IMAGE_ID}/info.json`,
         alt_text: 'A synthetic landscape',
-        width: 100,
-        height: 80,
+        width: 3000,
+        height: 2400,
         rights: 'public_domain',
       },
     });
     expect(JSON.stringify(result.structuredContent)).not.toMatch(/lqip|base64/);
+  });
+
+  // The museum's IIIF server refuses a size above the source, so a row's url is sized by its thumbnail width.
+  it('requests a narrower source at its own width, without url_large, on both surfaces', async () => {
+    serve(searchEnvelope([artworkRecord(4, { thumbnail: { width: 557, height: 768 } })], 1));
+    const result = await search();
+    const [row] = structuredOf<SearchRun>(result).artworks;
+    const url = `${IIIF_URL}/${IMAGE_ID}/full/557,/0/default.jpg`;
+    expect(fieldOf<{ url: string }>(row, 'image').url).toBe(url);
+    expect(row?.image).not.toHaveProperty('url_large');
+    expect(contentText(result)).toContain(url);
+    expect(contentText(result)).not.toContain('1686');
+    expect(structuredOf<SearchRun>(result)).not.toHaveProperty('notice');
+  });
+
+  it('names a row whose image width is unknown, which keeps the 843 px url, on both surfaces', async () => {
+    serve(
+      searchEnvelope(
+        [
+          artworkRecord(1, { thumbnail: { height: 80 } }),
+          artworkRecord(2),
+          artworkRecord(3, { thumbnail: null }),
+        ],
+        3,
+      ),
+    );
+    const result = await search();
+    const out = structuredOf<SearchRun>(result);
+    expect(fieldOf<{ url: string; url_large: string }>(out.artworks[0], 'image')).toMatchObject({
+      url: `${IIIF_URL}/${IMAGE_ID}/full/843,/0/default.jpg`,
+      url_large: `${IIIF_URL}/${IMAGE_ID}/full/1686,/0/default.jpg`,
+    });
+    const notice =
+      'No width is recorded for the primary image of id 1, 3; the url of each requests 843 px, which the museum refuses for a source narrower than that.';
+    expect(out.notice).toBe(notice);
+    expect(contentText(result)).toContain(notice);
   });
 
   it('withholds the large image from an in-copyright work and carries its gallery', async () => {

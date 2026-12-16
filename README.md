@@ -125,15 +125,15 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 
 Art Institute-specific:
 
-- Keyless access to the Art Institute of Chicago public API (`api.artic.edu/api/v1`); IIIF image URLs are built from each record (843 px for every image, 1686 px and a IIIF manifest for public-domain works), never fetched
+- Keyless access to the Art Institute of Chicago public API (`api.artic.edu/api/v1`); IIIF image URLs are built from each record (`url` at 843 px, or the source width when the source is narrower, for every image; `url_large` at 1686 px for public-domain sources at least that wide, which the museum may redirect to the 843 px `url`; a IIIF manifest for public-domain works), never fetched
 - One shared request pacer under the API's published limit of 60 requests a minute, retries for transient failures inside a 20-second deadline, and an in-process response cache (records 6 hours, searches 15 minutes, vocabularies 24 hours)
 - Text search requires every word to match, except common English words such as the and of and punctuation standing alone such as `&`, which are ignored, so totals are real and a miss reads as zero hits; results keep the museum's relevance order
 - Placeholder years in the museum's data (outside −8000 to 2100) are left out of output, year filters, and date sorts; `date_display` stays the authority. Date and acquisition sorts keep works with no value for the sorted field and list them last
 
 Agent-friendly output:
 
-- Rights travel with the data: `image.rights` (`public_domain` / `in_copyright`) on every image, with the 1686 px URL only where reuse is allowed; the API's `license_text` verbatim; `description_attribution` when CC BY text is returned; `source_citation` on audio-guide results; `publication_license_text` and `publication_citation` with publication sections
-- Partial results instead of failures: `artic_get_artworks` reports `missing_ids` and `deferred_ids`, and when a secondary lookup (related media, publication sections, artist counts) fails, the primary records still return with a `notice` naming what is missing
+- Rights travel with the data: `image.rights` (`public_domain` / `in_copyright`) on every image, with the 1686 px URL only where reuse is allowed and the source is at least that wide; the API's `license_text` verbatim; `description_attribution` when CC BY text is returned; `source_citation` on audio-guide results; `publication_license_text` and `publication_citation` with publication sections
+- Partial results instead of failures: `artic_get_artworks` reports `missing_ids` and `deferred_ids`, and when a secondary lookup (related media, publication sections, alternate image widths, artist counts) fails, the primary records still return with a `notice` naming what is missing
 - Paging that names the next move: `totalCount`, `has_more`, `next_page`, and a `notice` for the next page, the 1,000-match ceiling, or the filter to loosen after zero hits
 
 ## Data and licensing

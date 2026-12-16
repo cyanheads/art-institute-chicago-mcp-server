@@ -10,7 +10,7 @@
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { disposeAicService, initAicService } from '@/services/aic/aic-service.js';
 import {
   DEFAULT_SECTIONS,
@@ -22,6 +22,7 @@ import {
   barrier,
   behindFirewall,
   hangingResponder,
+  IMAGES,
   idSearchesOf,
   jsonResponder,
   networkErrorResponder,
@@ -43,6 +44,10 @@ import {
   artworkRecord,
   ES_BAD_REQUEST_TEXT,
   envelope,
+  IIIF_URL,
+  IMAGE_ID,
+  imageRecord,
+  imageUuid,
   inCopyrightArtworkRecord,
   SECTION_LICENSE,
   searchEnvelope,
@@ -136,13 +141,14 @@ const textsResponder = (ns: number[]) =>
 /** Routes `artworks` plus each kind's search; a kind left out fails if it is requested. */
 const setupLinked = (
   artworks: unknown[],
-  kinds: { sections?: Responder; sounds?: Responder; texts?: Responder },
+  kinds: { images?: Responder; sections?: Responder; sounds?: Responder; texts?: Responder },
 ) =>
   setup({
     [ARTWORKS]: jsonResponder(envelope(artworks)),
     ...(kinds.sounds ? { [SOUNDS]: kinds.sounds } : {}),
     ...(kinds.sections ? { [SECTIONS]: kinds.sections } : {}),
     ...(kinds.texts ? { [TEXTS]: kinds.texts } : {}),
+    ...(kinds.images ? { [IMAGES]: kinds.images } : {}),
   });
 
 const range = (count: number, from = 1) => Array.from({ length: count }, (_, i) => from + i);
@@ -1230,6 +1236,438 @@ describe('loadArtworkRecords', () => {
         expect(error).toBe(controller.signal.reason);
         expect(warningsOf(ctx)).toEqual([]);
       });
+    });
+  });
+
+  /**
+   * The museum's IIIF server refuses a size above the source, and the artwork record carries no
+   * alternate's width, so one `/images` search sizes the alternates of every returned record.
+   */
+  describe('alternate image widths', () => {
+    const at = (id: string, width: number) => `${IIIF_URL}/${id}/full/${width},/0/default.jpg`;
+    const links = (id: string, width: number, large: boolean) => ({
+      url: at(id, width),
+      ...(large && { url_large: at(id, 1686) }),
+      iiif_info_url: `${IIIF_URL}/${id}/info.json`,
+    });
+    /** What 0.4.1 built for every alternate: 843 px, and url_large on a public-domain work. */
+    const unsized = (id: string, isPublicDomain = true) => links(id, 843, isPublicDomain);
+    const widthsResponder = (widths: [string, unknown][]) =>
+      jsonResponder(searchEnvelope(widths.map(([id, width]) => imageRecord(id, width))));
+    const withAlternates = (id: number, alternates: string[], overrides = {}) =>
+      artworkRecord(id, { alt_image_ids: alternates, ...overrides });
+    const imageIdsRequested = (fetch: ReturnType<typeof routedFetch>): string[][] =>
+      idSearchesOf(fetch, IMAGES).map(({ ids }) => ids);
+    const widthsFailed = (artworks: string) =>
+      `The alternate image widths could not be loaded for artwork ${artworks}; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.`;
+
+    it('sizes each alternate by its /images width: 843 px or the narrower source, url_large from 1686 px', async () => {
+      const widths: [string, number][] = [
+        [imageUuid(1), 545],
+        [imageUuid(2), 842],
+        [imageUuid(3), 843],
+        [imageUuid(4), 1685],
+        [imageUuid(5), 1686],
+        [imageUuid(6), 16_657],
+      ];
+      setupLinked(
+        [
+          withAlternates(
+            1,
+            widths.map(([id]) => id),
+          ),
+        ],
+        {
+          images: widthsResponder(widths),
+        },
+      );
+      const result = await loadArtworkRecords(
+        request([1], { include_related_media: false }),
+        createMockContext(),
+      );
+      expect(result.artworks[0]?.alt_images).toEqual([
+        links(imageUuid(1), 545, false),
+        links(imageUuid(2), 842, false),
+        links(imageUuid(3), 843, false),
+        links(imageUuid(4), 843, false),
+        links(imageUuid(5), 843, true),
+        links(imageUuid(6), 843, true),
+      ]);
+      expect(result.notices).toEqual([]);
+    });
+
+    it('never gives an in-copyright alternate url_large, however wide', async () => {
+      setupLinked([withAlternates(1, [imageUuid(1), imageUuid(2)], { is_public_domain: false })], {
+        images: widthsResponder([
+          [imageUuid(1), 545],
+          [imageUuid(2), 16_657],
+        ]),
+      });
+      const result = await loadArtworkRecords(request([1]), createMockContext());
+      expect(result.artworks[0]?.alt_images).toEqual([
+        links(imageUuid(1), 545, false),
+        links(imageUuid(2), 843, false),
+      ]);
+    });
+
+    it('sizes the alternates when related media is declined, in one search of their ids', async () => {
+      const fetch = setupLinked([withAlternates(1, [imageUuid(2), imageUuid(1)])], {
+        images: widthsResponder([
+          [imageUuid(1), 600],
+          [imageUuid(2), 545],
+        ]),
+      });
+      const result = await loadArtworkRecords(
+        request([1], { include_related_media: false }),
+        createMockContext(),
+      );
+      expect(pathsRequested(fetch)).toEqual([ARTWORKS, IMAGES]);
+      expect(idSearchesOf(fetch, IMAGES)).toEqual([
+        { ids: [imageUuid(2), imageUuid(1)], fields: 'id,width' },
+      ]);
+      expect(result.artworks[0]?.alt_images?.map((image) => image.url)).toEqual([
+        at(imageUuid(2), 545),
+        at(imageUuid(1), 600),
+      ]);
+    });
+
+    it.each([
+      ['requested', true],
+      ['declined', false],
+    ])(
+      'sends no /images search when no record has alternates, related media %s',
+      async (_name, include) => {
+        const fetch = setupLinked(
+          [artworkRecord(1), artworkRecord(2, { alt_image_ids: null })],
+          {},
+        );
+        const result = await loadArtworkRecords(
+          request([1, 2], { include_related_media: include }),
+          createMockContext(),
+        );
+        expect(pathsRequested(fetch)).toEqual([ARTWORKS]);
+        for (const artwork of result.artworks) expect(artwork).not.toHaveProperty('alt_images');
+        expect(result.notices).toEqual([]);
+      },
+    );
+
+    it('loads the union once in record order, sizing an alternate two records share on both', async () => {
+      const fetch = setupLinked(
+        [withAlternates(1, [imageUuid(1), imageUuid(2)]), withAlternates(2, [imageUuid(2)])],
+        {
+          images: widthsResponder([
+            [imageUuid(2), 545],
+            [imageUuid(1), 3000],
+          ]),
+        },
+      );
+      const result = await loadArtworkRecords(request([1, 2]), createMockContext());
+      expect(imageIdsRequested(fetch)).toEqual([[imageUuid(1), imageUuid(2)]]);
+      expect(
+        result.artworks.map((artwork) => artwork.alt_images?.map((image) => image.url)),
+      ).toEqual([[at(imageUuid(1), 843), at(imageUuid(2), 545)], [at(imageUuid(2), 545)]]);
+    });
+
+    it('keeps the primary image sized by its own thumbnail width, never from an alternate', async () => {
+      setupLinked([withAlternates(4, [imageUuid(1)], { thumbnail: { width: 557, height: 768 } })], {
+        images: widthsResponder([[imageUuid(1), 16_657]]),
+      });
+      const result = await loadArtworkRecords(request([4]), createMockContext());
+      expect(result.artworks[0]?.image).toMatchObject({ url: at(IMAGE_ID, 557), width: 557 });
+      expect(result.artworks[0]?.image).not.toHaveProperty('url_large');
+      expect(result.artworks[0]?.alt_images).toEqual([links(imageUuid(1), 843, true)]);
+    });
+
+    it('sends the widths search alongside the three linked searches: none answers until all four are in flight', async () => {
+      const held = barrier(4);
+      setupLinked([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }], {
+        sounds: held(soundsResponder([1])),
+        sections: held(sectionsResponder([1])),
+        texts: held(textsResponder([1])),
+        images: held(widthsResponder([[imageUuid(1), 545]])),
+      });
+      const result = await loadArtworkRecords(request([1]), createMockContext());
+      expect(result.artworks[0]?.alt_images?.[0]?.url).toBe(at(imageUuid(1), 545));
+      expect(result.artworks[0]?.related_media).toHaveLength(2);
+      expect(result.artworks[0]?.publication_sections).toHaveLength(1);
+    });
+
+    /**
+     * At the default rate one 429 closes the pacer for 10 s, and a linked load waits at most 12 s for
+     * a slot, so each load queued ahead of the linked ones costs them a 1.2 s start gap of that margin.
+     */
+    it('leaves a record its first two linked kinds through one rate limit, as a record without alternates keeps them', async () => {
+      vi.useFakeTimers();
+      try {
+        let secondary = 0;
+        /** Whichever secondary request goes out first is rate limited, once. */
+        const afterOneLimit =
+          (inner: Responder): Responder =>
+          (url, init) =>
+            ++secondary === 1 ? jsonResponder({}, 429)(url, init) : inner(url, init);
+        initAicService({
+          contact: 'https://example.test/contact',
+          version: TEST_VERSION,
+          fetch: routedFetch({
+            [ARTWORKS]: jsonResponder(
+              envelope([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }]),
+            ),
+            [SOUNDS]: afterOneLimit(soundsResponder([1])),
+            [SECTIONS]: afterOneLimit(sectionsResponder([1])),
+            [TEXTS]: afterOneLimit(textsResponder([1])),
+            [IMAGES]: afterOneLimit(widthsResponder([[imageUuid(1), 545]])),
+          }),
+          requestsPerMinute: 50,
+        });
+        let settled = false;
+        const pending = loadArtworkRecords(request([1], { sections: [] }), createMockContext());
+        pending.finally(() => {
+          settled = true;
+        });
+        while (!settled) await vi.advanceTimersByTimeAsync(100);
+        const { artworks } = await pending;
+        expect(artworks[0]?.related_media?.map((media) => media.type)).toContain('sound');
+        expect(artworks[0]?.publication_sections).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    describe('the 100-image cap', () => {
+      const alternates = (from: number, count: number) =>
+        range(count, from).map((n) => imageUuid(n));
+
+      it('loads the first 100 alternates in record order and names the rest, which keep the 843 px url', async () => {
+        const fetch = setupLinked(
+          [withAlternates(1, alternates(1, 99)), withAlternates(2, alternates(100, 3))],
+          { images: widthsResponder(alternates(1, 100).map((id) => [id, 545])) },
+        );
+        const result = await loadArtworkRecords(request([1, 2]), createMockContext());
+        expect(imageIdsRequested(fetch)).toEqual([alternates(1, 100)]);
+        expect(result.artworks[1]?.alt_images).toEqual([
+          links(imageUuid(100), 545, false),
+          unsized(imageUuid(101)),
+          unsized(imageUuid(102)),
+        ]);
+        expect(result.notices).toEqual([
+          'Alternate image widths load for 100 images per call, which leaves alternate images 2 and 3 of artwork 2 unsized; the url of each requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks with fewer ids to size them.',
+        ]);
+      });
+
+      it('names each record left short, one image or several', async () => {
+        setupLinked(
+          [
+            withAlternates(1, alternates(1, 100)),
+            withAlternates(2, alternates(101, 1)),
+            withAlternates(3, [imageUuid(5), ...alternates(102, 2)]),
+          ],
+          { images: widthsResponder(alternates(1, 100).map((id) => [id, 3000])) },
+        );
+        const result = await loadArtworkRecords(request([1, 2, 3]), createMockContext());
+        expect(result.notices).toEqual([
+          'Alternate image widths load for 100 images per call, which leaves alternate image 1 of artwork 2 and alternate images 2 and 3 of artwork 3 unsized; the url of each requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks with fewer ids to size them.',
+        ]);
+        expect(result.artworks[2]?.alt_images?.[0]).toEqual(links(imageUuid(5), 843, true));
+      });
+
+      it('does not cap or notify at exactly 100 alternates', async () => {
+        const fetch = setupLinked(
+          [withAlternates(1, alternates(1, 60)), withAlternates(2, alternates(61, 40))],
+          { images: widthsResponder(alternates(1, 100).map((id) => [id, 545])) },
+        );
+        const result = await loadArtworkRecords(request([1, 2]), createMockContext());
+        expect(imageIdsRequested(fetch)).toEqual([alternates(1, 100)]);
+        expect(result.artworks[1]?.alt_images?.at(-1)).toEqual(links(imageUuid(100), 545, false));
+        expect(result.notices).toEqual([]);
+      });
+    });
+
+    describe('a width the museum does not record', () => {
+      it('names an alternate the API did not return or returned without a usable width; each keeps the 843 px url', async () => {
+        setupLinked([withAlternates(3538, [imageUuid(1), imageUuid(2), imageUuid(3)])], {
+          images: widthsResponder([
+            [imageUuid(1), 545],
+            [imageUuid(3), null],
+          ]),
+        });
+        const result = await loadArtworkRecords(request([3538]), createMockContext());
+        expect(result.artworks[0]?.alt_images).toEqual([
+          links(imageUuid(1), 545, false),
+          unsized(imageUuid(2)),
+          unsized(imageUuid(3)),
+        ]);
+        expect(result.notices).toEqual([
+          'No width is recorded for alternate images 2 and 3 of artwork 3538; the url of each requests 843 px, which the museum refuses for a source narrower than that.',
+        ]);
+      });
+
+      it.each([
+        ['no thumbnail', { thumbnail: null }],
+        ['a thumbnail without a width', { thumbnail: { height: 768 } }],
+        ['a zero width', { thumbnail: { width: 0, height: 0 } }],
+      ])('names a primary image with %s, which keeps the 843 px url', async (_name, overrides) => {
+        const fetch = setupLinked([artworkRecord(4, overrides), artworkRecord(5)], {});
+        const result = await loadArtworkRecords(
+          request([4, 5], { include_related_media: false }),
+          createMockContext(),
+        );
+        expect(pathsRequested(fetch)).toEqual([ARTWORKS]);
+        expect(result.artworks[0]?.image).toMatchObject({
+          url: at(IMAGE_ID, 843),
+          url_large: at(IMAGE_ID, 1686),
+        });
+        expect(result.notices).toEqual([
+          'No width is recorded for the primary image of artwork 4; its url requests 843 px, which the museum refuses for a source narrower than that.',
+        ]);
+      });
+
+      it('says nothing of a record with no primary image', async () => {
+        setupLinked([artworkRecord(1, { image_id: null, thumbnail: null })], {});
+        const result = await loadArtworkRecords(request([1]), createMockContext());
+        expect(result.artworks[0]).not.toHaveProperty('image');
+        expect(result.notices).toEqual([]);
+      });
+    });
+
+    describe('a failed /images search', () => {
+      it.each([
+        ['a 5xx', jsonResponder({}, 500)],
+        ['a rate limit', jsonResponder({}, 429)],
+        ['a firewall 403', textResponder('<html>blocked</html>', 403)],
+        ['a 400 rejection', textResponder(ES_BAD_REQUEST_TEXT, 400)],
+        ['a network failure', networkErrorResponder()],
+        ['an unreadable body', textResponder('not json')],
+        ['a body whose image has a numeric id', jsonResponder(envelope([{ id: 5, width: 545 }]))],
+      ])(
+        'returns every alternate as 0.4.1 built it, with a notice, on %s',
+        async (_name, images) => {
+          setupLinked(
+            [
+              withAlternates(1, [imageUuid(1)]),
+              artworkRecord(2),
+              withAlternates(3, [imageUuid(3)], { is_public_domain: false }),
+            ],
+            { images },
+          );
+          const ctx = createMockContext();
+          const result = await loadArtworkRecords(
+            request([1, 2, 3], { include_related_media: false }),
+            ctx,
+          );
+          expect(result.artworks.map((artwork) => artwork.alt_images)).toEqual([
+            [unsized(imageUuid(1))],
+            undefined,
+            [unsized(imageUuid(3), false)],
+          ]);
+          expect(result.notices).toEqual([widthsFailed('1, 3')]);
+          expect(warningsOf(ctx)).toEqual([
+            'Linked alternate image widths could not be loaded; returning records without them',
+          ]);
+        },
+      );
+
+      it('degrades alone: the linked records still attach, and its notice follows theirs', async () => {
+        setupLinked([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }], {
+          sounds: jsonResponder({}, 500),
+          sections: sectionsResponder([1]),
+          texts: textsResponder([1]),
+          images: jsonResponder({}, 500),
+        });
+        const result = await loadArtworkRecords(request([1, 7]), createMockContext());
+        expect(result.artworks[0]?.related_media?.map((media) => media.type)).toEqual(['text']);
+        expect(result.artworks[0]?.publication_sections).toHaveLength(1);
+        expect(result.notices).toEqual([
+          'No artwork exists for id 7; find ids with artic_search_artworks.',
+          degradedNotice,
+          widthsFailed('1'),
+        ]);
+      });
+
+      it('fails the call when the primary fetch fails, sending no /images search', async () => {
+        const fetch = setup({ [ARTWORKS]: jsonResponder({}, 503), [IMAGES]: widthsResponder([]) });
+        await expect(loadArtworkRecords(request([1]), createMockContext())).rejects.toBeInstanceOf(
+          McpError,
+        );
+        expect(pathsRequested(fetch)).not.toContain(IMAGES);
+      });
+    });
+
+    describe('cancellation', () => {
+      const cancelled = () => new DOMException('cancelled by caller', 'AbortError');
+
+      it('rethrows rather than degrading when the signal aborts during the /images search', async () => {
+        const controller = new AbortController();
+        setupLinked([withAlternates(1, [imageUuid(1)])], {
+          images: () => {
+            controller.abort(cancelled());
+            throw controller.signal.reason;
+          },
+        });
+        const ctx = createMockContext({ signal: controller.signal });
+        const error = await rejectionOf(
+          loadArtworkRecords(request([1], { include_related_media: false }), ctx),
+        );
+        expect(error).toBe(controller.signal.reason);
+        expect(warningsOf(ctx)).toEqual([]);
+      });
+
+      it('rethrows it from the /images search while the linked searches are in flight', async () => {
+        const controller = new AbortController();
+        const held = barrier(4);
+        const fetch = setupLinked([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }], {
+          sounds: held(hangingResponder),
+          sections: held(hangingResponder),
+          texts: held(hangingResponder),
+          images: held(() => {
+            controller.abort(cancelled());
+            throw controller.signal.reason;
+          }),
+        });
+        const ctx = createMockContext({ signal: controller.signal });
+        const error = await rejectionOf(loadArtworkRecords(request([1]), ctx));
+        expect(error).toBe(controller.signal.reason);
+        expect(pathsRequested(fetch)).toHaveLength(5);
+        expect(warningsOf(ctx)).toEqual([]);
+      });
+
+      it('rethrows it after the /images search has already degraded', async () => {
+        const controller = new AbortController();
+        const ctx = createMockContext({ signal: controller.signal });
+        const warn = ctx.log.warning.bind(ctx.log);
+        ctx.log.warning = (...args) => {
+          warn(...args);
+          controller.abort(cancelled());
+        };
+        setupLinked([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }], {
+          sounds: hangingResponder,
+          sections: hangingResponder,
+          texts: hangingResponder,
+          images: jsonResponder({ status: 403, error: 'Forbidden' }, 403),
+        });
+        const error = await rejectionOf(loadArtworkRecords(request([1]), ctx));
+        expect(error).toBe(controller.signal.reason);
+        expect(warningsOf(ctx)).toHaveLength(1);
+      });
+    });
+
+    it('orders the width notices failed or capped first, then unrecorded, after every other notice', async () => {
+      setupLinked(
+        [
+          withAlternates(
+            1,
+            range(100).map((n) => imageUuid(n)),
+            { thumbnail: null },
+          ),
+          withAlternates(2, [imageUuid(101)]),
+        ],
+        { images: widthsResponder(range(99).map((n) => [imageUuid(n), 3000])) },
+      );
+      const result = await loadArtworkRecords(request([1, 2, 9]), createMockContext());
+      expect(result.notices).toEqual([
+        'No artwork exists for id 9; find ids with artic_search_artworks.',
+        'Alternate image widths load for 100 images per call, which leaves alternate image 1 of artwork 2 unsized; its url requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks with fewer ids to size them.',
+        'No width is recorded for the primary image and alternate image 100 of artwork 1; the url of each requests 843 px, which the museum refuses for a source narrower than that.',
+      ]);
     });
   });
 

@@ -30,6 +30,7 @@ import {
   jsonResponder,
   networkErrorResponder,
   numberedSearch,
+  POST_BODY_LIMIT,
   queryParam,
   queryStringBytes,
   type Responder,
@@ -64,6 +65,8 @@ import {
   exhibitionRecord,
   IIIF_URL,
   IMAGE_ID,
+  imageRecord,
+  imageUuid,
   inCopyrightArtworkRecord,
   LIVE_ENVELOPES,
   MOBILE_SOUND_LICENSE,
@@ -966,6 +969,22 @@ describe('AicService ranking text', () => {
   );
 
   it.each(endpoints)(
+    '%s leaves a word beside a parenthesis out of an every-field must clause only, keeping the parentheses',
+    async (name, _path, call, rest) => {
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+      const queries = [
+        ['Vogue Cover (Jean Patchett), New York', 'Vogue Cover (Jean Patchett)New York'],
+        ['Lucie Degas (The Uncle and Cousin)', 'Lucie Degas (Uncle Cousin)'],
+      ] as const;
+      for (const [query] of queries) await call(service, query);
+      queries.forEach(([query, everyField], index) => {
+        const must = name === 'searchAgents' ? query : everyField;
+        expect(searchBodyOf(urlOfCall(fetch, index))).toEqual({ q: query, ...rest(must) });
+      });
+    },
+  );
+
+  it.each(endpoints)(
     '%s sends a must clause of only stop words and operators as typed',
     async (_name, _path, call, rest) => {
       const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
@@ -1573,6 +1592,471 @@ describe('AicService deadline and cancellation', () => {
   });
 });
 
+// --- Concurrent identical requests -----------------------------------------------------
+
+describe('AicService concurrent identical requests', () => {
+  type Service = TestService['service'];
+  type Ctx = ReturnType<typeof makeCtx>;
+  const search = (service: Service, ctx: Ctx = makeCtx()) =>
+    service.searchArtworks(artworkParams({ query: 'water' }), ctx);
+  const vocabulary = (service: Service, ctx: Ctx = makeCtx()) =>
+    service.aggregate('subject_titles.keyword', { public_domain_only: false }, ctx);
+  const cancellable = (signal: AbortSignal) => createMockContext({ signal });
+
+  /** Holds every response until `open()`; a held request rejects with its signal's reason on abort. */
+  function gate() {
+    const { promise: opened, resolve: open } = Promise.withResolvers<void>();
+    const hold =
+      (inner: Responder): Responder =>
+      (url, init) =>
+        new Promise<Response>((resolve, reject) => {
+          const signal = init.signal;
+          signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+          opened.then(() => inner(url, init)).then(resolve, reject);
+        });
+    return { hold, open: () => open() };
+  }
+
+  /** Wraps `inner`, recording the signal each run is handed: one run per attempt. */
+  function recordingPacer(inner: Pacer): { pacer: Pacer; runs: (AbortSignal | undefined)[] } {
+    const runs: (AbortSignal | undefined)[] = [];
+    const pacer: Pacer = {
+      get cooldown() {
+        return inner.cooldown;
+      },
+      dispose: () => inner.dispose(),
+      [Symbol.dispose]: () => inner.dispose(),
+      run: (task, options) => {
+        runs.push(options?.signal);
+        return inner.run(task, options);
+      },
+    };
+    return { pacer, runs };
+  }
+
+  /** Runs `work`, returning every unhandled rejection reported while it ran. */
+  async function unhandledDuring(work: () => Promise<void>): Promise<unknown[]> {
+    const seen: unknown[] = [];
+    const record = (reason: unknown) => seen.push(reason);
+    process.on('unhandledRejection', record);
+    try {
+      await work();
+      // Node reports an unhandled rejection after the microtask queue drains.
+      await new Promise((resolve) => setImmediate(resolve));
+    } finally {
+      process.off('unhandledRejection', record);
+    }
+    return seen;
+  }
+
+  const ROUTES: [string, (s: Service, ctx: Ctx) => Promise<unknown>][] = [
+    ['a vocabulary', (s, ctx) => vocabulary(s, ctx)],
+    ['an artworks search', (s, ctx) => search(s, ctx)],
+    [
+      'an artworks search sent as POST',
+      (s, ctx) =>
+        s.searchArtworks(artworkParams({ query: 'water lilies '.repeat(200).trim() }), ctx),
+    ],
+    ['artworks by id', (s, ctx) => s.getArtworks([1, 2], [], ctx)],
+    ['agents by id', (s, ctx) => s.getAgents([1, 2], ctx)],
+    [
+      'an agents search',
+      (s, ctx) => s.searchAgents({ artists_only: true, limit: 10, page: 1, query: 'monet' }, ctx),
+    ],
+    ['the artist counts', (s, ctx) => s.artistWorkStats([1, 2], ctx)],
+    [
+      'an exhibitions search',
+      (s, ctx) => s.searchExhibitions({ limit: 10, page: 1, sort: 'start_desc', when: 'any' }, ctx),
+    ],
+    [
+      'an audio-guide search',
+      (s, ctx) => s.searchMobileSounds({ limit: 2, page: 1, query: 'monet' }, ctx),
+    ],
+    ['linked sound recordings', (s, ctx) => s.getSounds([soundUuid(1)], ctx)],
+    ['linked publication sections', (s, ctx) => s.getSections([1], ctx)],
+    ['linked text documents', (s, ctx) => s.getTexts([textUuid(1)], ctx)],
+  ];
+
+  it.each(ROUTES)(
+    'sends two concurrent cold calls for %s as one request, then serves the next from cache',
+    async (_route, call) => {
+      const held = gate();
+      const { service, fetch } = createTestService(scriptedFetch(held.hold(emptyResponder)));
+      const both = Promise.all([call(service, makeCtx()), call(service, makeCtx())]);
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+      held.open();
+      const [first, second] = await both;
+      expect(second).toEqual(first);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await expect(call(service, makeCtx())).resolves.toEqual(first);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('shares each chunk of a split id listing between two identical calls', async () => {
+    const held = gate();
+    const { service, fetch } = createTestService(
+      scriptedFetch(held.hold(byIdsResponder((id) => artworkRecord(id)))),
+    );
+    const ids = idsOfWidth(16);
+    const both = Promise.all([
+      service.getArtworks(ids, [], makeCtx()),
+      service.getArtworks(ids, [], makeCtx()),
+    ]);
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    held.open();
+    const [first, second] = await both;
+    expect(second).toEqual(first);
+    expect(first.entries).toHaveLength(100);
+    const urls = fetch.mock.calls.map(([url]) => url);
+    expect(urls).toHaveLength(2);
+    expect(new Set(urls).size).toBe(2);
+  });
+
+  it('serves 25 concurrent identical callers with one request at the default rate', async () => {
+    const held = gate();
+    const { service, fetch } = createTestService(
+      scriptedFetch(held.hold(jsonResponder(searchEnvelope([artworkRecord(1)], 1)))),
+      { productionPacer: true },
+    );
+    try {
+      const calls = Array.from({ length: 25 }, () => search(service));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+      held.open();
+      const [first, ...rest] = await Promise.all(calls);
+      if (!first) throw new Error('Expected 25 results');
+      expect(fetch).toHaveBeenCalledTimes(1);
+      first.artworks.length = 0;
+      expect(rest).toHaveLength(24);
+      for (const result of rest) expect(result.artworks.map((artwork) => artwork.id)).toEqual([1]);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it('paces each attempt of the shared request once, however many callers wait on it', async () => {
+    const inner = createPacer({ name: 'aic-test-shared-attempts' });
+    const { pacer, runs } = recordingPacer(inner);
+    const { service, fetch } = createTestService(
+      scriptedFetch(jsonResponder({}, 503), emptyResponder),
+      { pacer },
+    );
+    const results = await Promise.all([search(service), search(service), search(service)]);
+    expect(results.map((result) => result.total)).toEqual([0, 0, 0]);
+    expect(runs).toHaveLength(2);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    inner.dispose();
+  });
+
+  it.each([
+    ['the caller that started it', 0],
+    ['a caller that joined it', 1],
+  ])(
+    'ends only the wait of %s on cancellation, with its own reason, while the other gets the result',
+    async (_who, cancelledIndex) => {
+      const held = gate();
+      const { service, fetch } = createTestService(
+        scriptedFetch(held.hold(jsonResponder(searchEnvelope([artworkRecord(1)], 1)))),
+      );
+      const controller = new AbortController();
+      const ctxOf = (index: number) =>
+        index === cancelledIndex ? cancellable(controller.signal) : makeCtx();
+      const first = search(service, ctxOf(0));
+      const second = search(service, ctxOf(1));
+      const cancelled = rejectionOf(cancelledIndex === 0 ? first : second);
+      const kept = cancelledIndex === 0 ? second : first;
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+      const reason = new DOMException('cancelled by caller', 'AbortError');
+      controller.abort(reason);
+      expect(await cancelled).toBe(reason);
+      expect(fetch.mock.calls[0]?.[1].signal?.aborted).toBe(false);
+      held.open();
+      await expect(kept).resolves.toMatchObject({ total: 1 });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('aborts the shared request when its last caller leaves, and the next call starts afresh', async () => {
+    const { service, fetch } = createTestService(scriptedFetch(hangingResponder, emptyResponder));
+    const unhandled = await unhandledDuring(async () => {
+      const starter = new AbortController();
+      const joiner = new AbortController();
+      const started = rejectionOf(vocabulary(service, cancellable(starter.signal)));
+      const joined = rejectionOf(vocabulary(service, cancellable(joiner.signal)));
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+      const shared = fetch.mock.calls[0]?.[1].signal;
+      const reason = new DOMException('cancelled by caller', 'AbortError');
+      starter.abort(reason);
+      expect(await started).toBe(reason);
+      expect(shared?.aborted).toBe(false);
+      // The SDK aborts with the reason text of the client's cancelled notification, which is no Error.
+      joiner.abort('user cancelled');
+      expect(await joined).toBe('user cancelled');
+      expect(shared?.aborted).toBe(true);
+      await expect(vocabulary(service)).resolves.toMatchObject({ buckets: [] });
+    });
+    expect(unhandled).toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps a newer request for a URL open to joiners when an aborted one for it settles after', async () => {
+    const held = gate();
+    const { service, fetch } = createTestService(
+      scriptedFetch(hangingResponder, held.hold(emptyResponder)),
+    );
+    const leaving = new AbortController();
+    const aborted = rejectionOf(vocabulary(service, cancellable(leaving.signal)));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    leaving.abort('gone');
+    // Started before the aborted request has settled.
+    const newer = vocabulary(service);
+    expect(await aborted).toBe('gone');
+    await new Promise((resolve) => setImmediate(resolve));
+    const joined = vocabulary(service);
+    held.open();
+    const [first, second] = await Promise.all([newer, joined]);
+    expect(second).toEqual(first);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives up the queued pacer slot when every caller leaves before the request starts', async () => {
+    vi.useFakeTimers();
+    const inner = createPacer({ name: 'aic-test-shared-queue', minStartGapMs: 10_000 });
+    const { pacer, runs } = recordingPacer(inner);
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), { pacer });
+    await service.searchArtworks(artworkParams({ query: 'one' }), makeCtx());
+    const starter = new AbortController();
+    const joiner = new AbortController();
+    const started = rejectionOf(search(service, cancellable(starter.signal)));
+    const joined = rejectionOf(search(service, cancellable(joiner.signal)));
+    expect(runs).toHaveLength(2);
+    starter.abort();
+    expect(runs[1]?.aborted).toBe(false);
+    joiner.abort();
+    expect(runs[1]?.aborted).toBe(true);
+    expect((await started) as Error).toMatchObject({ name: 'AbortError' });
+    expect((await joined) as Error).toMatchObject({ name: 'AbortError' });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    inner.dispose();
+  });
+
+  it('lets a caller whose signal is already aborted neither start nor join a request', async () => {
+    const { service, fetch } = createTestService(scriptedFetch(hangingResponder));
+    const live = new AbortController();
+    const pending = rejectionOf(vocabulary(service, cancellable(live.signal)));
+    await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+    const gone = new AbortController();
+    gone.abort('already gone');
+    expect(await rejectionOf(vocabulary(service, cancellable(gone.signal)))).toBe('already gone');
+    live.abort('done');
+    expect(await pending).toBe('done');
+    expect(fetch.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('rethrows a cancellation that lands while its request is still starting, and aborts the request', async () => {
+    const controller = new AbortController();
+    const reason = new DOMException('cancelled by caller', 'AbortError');
+    const { service, fetch } = createTestService(
+      scriptedFetch((url, init) => {
+        controller.abort(reason);
+        return hangingResponder(url, init);
+      }),
+    );
+    expect(await rejectionOf(vocabulary(service, cancellable(controller.signal)))).toBe(reason);
+    expect(fetch.mock.calls[0]?.[1].signal?.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("holds a later chunk that joins another call's fresh request to what remains of its own deadline", async () => {
+    const ids = idsOfWidth(16);
+    const probe = createTestService(scriptedFetch(jsonResponder(envelope([]))));
+    await probe.service.getArtworks(ids, [], makeCtx());
+    const laterChunk = idsOf(urlOfCall(probe.fetch, 1));
+    vi.useFakeTimers();
+    const slowFirst: Responder = (url, init) =>
+      new Promise((resolve) => {
+        setTimeout(() => resolve(jsonResponder(envelope([]))(url, init)), 3_000);
+      });
+    const { service, fetch } = createTestService(scriptedFetch(slowFirst, hangingResponder), {
+      retry: { baseDelayMs: 0, deadlineMs: 5_000 },
+    });
+    let listingSettled = false;
+    const listing = rejection(service.getArtworks(ids, [], makeCtx())).finally(() => {
+      listingSettled = true;
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    let chunkSettled = false;
+    const chunk = rejection(service.getArtworks(laterChunk, [], makeCtx())).finally(() => {
+      chunkSettled = true;
+    });
+    await vi.advanceTimersByTimeAsync(2_999);
+    expect(listingSettled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    const error = await listing;
+    expect(error.code).toBe(JsonRpcErrorCode.Timeout);
+    expect(error.data).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs: 2_000 });
+    expect(error.message).not.toMatch(/join|another|shar/i);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(urlOfCall(fetch, 1)).toBe(urlOfCall(probe.fetch, 1));
+    expect(chunkSettled).toBe(false);
+    expect(fetch.mock.calls[1]?.[1].signal?.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(chunkSettled).toBe(true);
+    expect((await chunk).data).toMatchObject({
+      reason: 'retry_deadline_exceeded',
+      deadlineMs: 5_000,
+    });
+  });
+
+  it("gives a caller whose deadline outlasts the shared request's that request's own failure", async () => {
+    vi.useFakeTimers();
+    const { service, fetch } = createTestService(scriptedFetch(hangingResponder), {
+      retry: { baseDelayMs: 0, deadlineMs: 5_000 },
+    });
+    const settled: string[] = [];
+    const first = rejection(search(service)).finally(() => settled.push('first'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    const second = rejection(search(service)).finally(() => settled.push('second'));
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(settled.sort()).toEqual(['first', 'second']);
+    const error = await first;
+    expect(await second).toBe(error);
+    expect(error.data).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs: 5_000 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('hands every caller the one Timeout of a shared request that outlasts its deadline, then fetches again', async () => {
+    const { service, fetch } = createTestService(scriptedFetch(hangingResponder, emptyResponder), {
+      retry: { baseDelayMs: 0, deadlineMs: 60 },
+    });
+    const errors = await Promise.all(Array.from({ length: 5 }, () => rejection(search(service))));
+    for (const error of errors) expect(error).toBe(errors[0]);
+    expect(errors[0]).toMatchObject({
+      code: JsonRpcErrorCode.Timeout,
+      data: { reason: 'retry_deadline_exceeded', deadlineMs: 60 },
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await expect(search(service)).resolves.toMatchObject({ total: 0 });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each<[string, Responder, number, { code: JsonRpcErrorCode; data?: Record<string, unknown> }]>([
+    [
+      'a 429 whose Retry-After outlasts the retry cap',
+      jsonResponder({}, 429, { 'retry-after': '30' }),
+      1,
+      { code: JsonRpcErrorCode.RateLimited, data: { reason: 'rate_limited', status: 429 } },
+    ],
+    [
+      'a firewall block',
+      textResponder(EDGE_BLOCK_HTML, 403, { 'content-type': 'text/html' }),
+      1,
+      { code: JsonRpcErrorCode.Forbidden, data: { reason: 'request_blocked' } },
+    ],
+    [
+      'a search backend rejection',
+      textResponder(ES_BAD_REQUEST_TEXT, 400),
+      1,
+      { code: JsonRpcErrorCode.InternalError, data: { reason: 'upstream_rejected_query' } },
+    ],
+    [
+      'a network failure on every attempt',
+      networkErrorResponder(),
+      3,
+      { code: JsonRpcErrorCode.ServiceUnavailable },
+    ],
+  ])(
+    'hands every caller the one classified failure of %s, caches nothing, and fetches again next time',
+    async (_failure, failing, attempts, expected) => {
+      const { service, fetch } = createTestService(
+        scriptedFetch(...Array.from({ length: attempts }, () => failing), emptyResponder),
+      );
+      const errors = await Promise.all(Array.from({ length: 5 }, () => rejection(search(service))));
+      for (const error of errors) expect(error).toBe(errors[0]);
+      expect(errors[0]).toMatchObject(expected);
+      expect(fetch).toHaveBeenCalledTimes(attempts);
+      await expect(search(service)).resolves.toMatchObject({ total: 0 });
+      expect(fetch).toHaveBeenCalledTimes(attempts + 1);
+    },
+  );
+
+  it('hands every caller one rate_limited error when the shared request is shed, and queues afresh next time', async () => {
+    const inner = createPacer({ name: 'aic-test-shared-shed' });
+    let runs = 0;
+    const pacer: Pacer = {
+      get cooldown() {
+        return inner.cooldown;
+      },
+      dispose: () => inner.dispose(),
+      [Symbol.dispose]: () => inner.dispose(),
+      run: (task, options) => {
+        runs += 1;
+        if (runs > 1) return inner.run(task, options);
+        return Promise.reject(
+          rateLimited('queue shed', {
+            reason: 'pacer_shed',
+            shedKind: 'wait_projected',
+            retryAfter: 12,
+          }),
+        );
+      },
+    };
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), { pacer });
+    const errors = await Promise.all(Array.from({ length: 3 }, () => rejection(search(service))));
+    for (const error of errors) expect(error).toBe(errors[0]);
+    expect(errors[0]?.data).toMatchObject({ reason: 'rate_limited', retryAfter: 12 });
+    expect(runs).toBe(1);
+    expect(fetch).not.toHaveBeenCalled();
+    await expect(search(service)).resolves.toMatchObject({ total: 0 });
+    expect(runs).toBe(2);
+    inner.dispose();
+  });
+
+  it("keeps each caller's result independent of what another caller does to its own", async () => {
+    const { service } = createTestService(
+      scriptedFetch(jsonResponder(searchEnvelope([artworkRecord(1)], 1))),
+    );
+    const [first, second] = await Promise.all([search(service), search(service)]);
+    first.artworks.length = 0;
+    expect(second.artworks.map((artwork) => artwork.id)).toEqual([1]);
+    await expect(search(service)).resolves.toMatchObject({ artworks: [{ id: 1 }] });
+  });
+
+  it('parses the shared body once for every caller waiting on it', async () => {
+    const parses = [vi.spyOn(VocabularySchema, 'safeParse'), vi.spyOn(VocabularySchema, 'parse')];
+    const { service, fetch } = createTestService(
+      scriptedFetch(jsonResponder(LIVE_ENVELOPES.vocabulary)),
+    );
+    const [first, second] = await Promise.all([vocabulary(service), vocabulary(service)]);
+    expect(second).toEqual(first);
+    first.buckets.length = 0;
+    expect(second.buckets.length).toBeGreaterThan(0);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(parses.reduce((total, spy) => total + spy.mock.calls.length, 0)).toBe(1);
+  });
+
+  it('logs a join to the process log only, so no caller learns what another one asked', async () => {
+    const processLog = vi.spyOn(logger, 'debug');
+    const { service } = createTestService(scriptedFetch(emptyResponder));
+    const starter = makeCtx();
+    const joiner = makeCtx();
+    await Promise.all([search(service, starter), search(service, joiner)]);
+    for (const ctx of [starter, joiner]) {
+      const calls = (ctx.log as MockContextLogger).calls;
+      expect(calls.some((c) => /join/i.test(c.msg))).toBe(false);
+    }
+    expect(processLog).toHaveBeenCalledWith(
+      'Art Institute API request joined',
+      expect.objectContaining({
+        requestId: joiner.requestId,
+        extra: expect.objectContaining({ path: '/artworks/search' }),
+      }),
+    );
+  });
+});
+
 // --- Pacer -----------------------------------------------------------------------------
 
 describe('AicService pacer', () => {
@@ -1701,6 +2185,24 @@ describe('AicService pacer', () => {
       const tooLate = await behindOneStart(12_001);
       const shed = rejection(load(tooLate.service));
       await vi.advanceTimersByTimeAsync(12_001);
+      const error = await shed;
+      expect(error.data).toMatchObject({ reason: 'rate_limited' });
+      expect(tooLate.fetch).toHaveBeenCalledTimes(1);
+      tooLate.pacer.dispose();
+    });
+
+    // Below the 10 s rate-limit cooldown, so a cooldown drops the widths before any linked load.
+    it('waits up to 9 seconds to load alternate image widths, then gives the slot up', async () => {
+      const inTime = await behindOneStart(9_000);
+      const loaded = inTime.service.getImageWidths([imageUuid(1)], makeCtx());
+      await vi.advanceTimersByTimeAsync(9_000);
+      await loaded;
+      expect(inTime.fetch).toHaveBeenCalledTimes(2);
+      inTime.pacer.dispose();
+
+      const tooLate = await behindOneStart(9_001);
+      const shed = rejection(tooLate.service.getImageWidths([imageUuid(1)], makeCtx()));
+      await vi.advanceTimersByTimeAsync(9_001);
       const error = await shed;
       expect(error.data).toMatchObject({ reason: 'rate_limited' });
       expect(tooLate.fetch).toHaveBeenCalledTimes(1);
@@ -2761,11 +3263,22 @@ describe('AicService.searchArtworks', () => {
           url_large: `${IIIF_URL}/${IMAGE_ID}/full/1686,/0/default.jpg`,
           iiif_info_url: `${IIIF_URL}/${IMAGE_ID}/info.json`,
           alt_text: 'A synthetic landscape',
-          width: 100,
-          height: 80,
+          width: 3000,
+          height: 2400,
           rights: 'public_domain',
         },
         web_url: 'https://www.artic.edu/artworks/7',
+      });
+    });
+
+    it('sizes the image URLs by the thumbnail width, the source width', async () => {
+      const artwork = await one(artworkRecord(4, { thumbnail: { width: 557, height: 768 } }));
+      expect(artwork?.image).toEqual({
+        url: `${IIIF_URL}/${IMAGE_ID}/full/557,/0/default.jpg`,
+        iiif_info_url: `${IIIF_URL}/${IMAGE_ID}/info.json`,
+        width: 557,
+        height: 768,
+        rights: 'public_domain',
       });
     });
 
@@ -3080,6 +3593,30 @@ describe('AicService.getArtworks', () => {
       scriptedFetch(jsonResponder(envelope([artworkRecord(1)]))),
     );
     expect((await service.getArtworks([1], [], ctx)).license_text).toBe(ARTWORK_LICENSE);
+  });
+
+  it('carries each entry its uuid-shaped alternate image ids in record order, and the batch its IIIF base', async () => {
+    const second = '77777777-8888-9999-aaaa-bbbbbbbbbbbb';
+    const { service } = createTestService(
+      scriptedFetch(
+        jsonResponder(
+          envelope(
+            [
+              artworkRecord(1, { alt_image_ids: [second, '../x?y', ALT_IMAGE_ID] }),
+              artworkRecord(2, { alt_image_ids: null }),
+            ],
+            { iiifUrl: 'https://www.artic.edu/iiif/3' },
+          ),
+        ),
+      ),
+    );
+    const result = await service.getArtworks([1, 2], [], ctx);
+    expect(result.entries.map((entry) => entry.alt_image_ids)).toEqual([
+      [second, ALT_IMAGE_ID],
+      [],
+    ]);
+    expect(result.iiif_url).toBe('https://www.artic.edu/iiif/3');
+    expect(result.entries[0]?.detail).not.toHaveProperty('alt_image_ids');
   });
 
   describe('detail normalization', () => {
@@ -3610,6 +4147,74 @@ describe('AicService.getTexts', () => {
       ],
     );
     expect(result.texts.map((text) => text.id)).toEqual([textUuid(4)]);
+  });
+});
+
+// --- getImageWidths ----------------------------------------------------------------------------------------
+
+describe('AicService.getImageWidths', () => {
+  const ctx = makeCtx();
+
+  it('searches /images for the uuids by an id terms filter, sized to the list, with the id and width fields', async () => {
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+    await service.getImageWidths([imageUuid(2), imageUuid(1)], ctx);
+    const sent = searchCallOf(fetch);
+    expect(new URL(sent.url).pathname).toBe('/api/v1/images/search');
+    expect(sent.method).toBe('GET');
+    expect(sent.body).toEqual({
+      query: { bool: { filter: [{ terms: { id: [imageUuid(2), imageUuid(1)] } }] } },
+      limit: 2,
+      fields: 'id,width',
+    });
+  });
+
+  it("posts 100 uuids past the GET limit, under the firewall's body limit, and returns every width in request order", async () => {
+    const ids = Array.from({ length: 100 }, (_, index) => imageUuid(index + 1));
+    const { service, fetch } = createTestService(
+      scriptedFetch(
+        behindFirewall(
+          jsonResponder(searchEnvelope([...ids].reverse().map((id) => imageRecord(id, 900)))),
+        ),
+      ),
+    );
+    const result = await service.getImageWidths(ids, ctx);
+    expect(result.images.map((image) => image.id)).toEqual(ids);
+    const sent = searchCallOf(fetch);
+    expect(sent.method).toBe('POST');
+    expect(Buffer.byteLength(String(sent.init.body))).toBeLessThan(POST_BODY_LIMIT);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('reorders to request order and drops unknown uuids', async () => {
+    const { service } = createTestService(
+      scriptedFetch(
+        jsonResponder(
+          searchEnvelope([imageRecord(imageUuid(3), 16_657), imageRecord(imageUuid(1), 545)]),
+        ),
+      ),
+    );
+    const result = await service.getImageWidths([imageUuid(1), imageUuid(2), imageUuid(3)], ctx);
+    expect(result.images).toEqual([
+      { id: imageUuid(1), width: 545 },
+      { id: imageUuid(3), width: 16_657 },
+    ]);
+  });
+
+  it('drops an image whose width is not a positive integer, leaving its width unknown', async () => {
+    const widths = [null, 0, -545, 545.5, '545', undefined];
+    const ids = widths.map((_, index) => imageUuid(index + 1));
+    const { service } = createTestService(
+      scriptedFetch(
+        jsonResponder(
+          searchEnvelope([
+            ...widths.map((width, index) => imageRecord(ids[index] as string, width)),
+            imageRecord(imageUuid(9), 1),
+          ]),
+        ),
+      ),
+    );
+    const result = await service.getImageWidths([...ids, imageUuid(9)], ctx);
+    expect(result.images).toEqual([{ id: imageUuid(9), width: 1 }]);
   });
 });
 

@@ -9,6 +9,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import {
+  artistMatchText,
   artworkIdItem,
   artworkWebUrl,
   blankAsUnset,
@@ -26,6 +27,7 @@ import {
   idListInput,
   iiifBaseUrl,
   iiifImageId,
+  iiifImageLinks,
   iiifImageUrl,
   iiifInfoUrl,
   inlineSafe,
@@ -43,7 +45,9 @@ import {
   quoteBlock,
   rankingText,
   SEARCH_WINDOW,
+  sourceWidth,
   stringList,
+  unsizedUrlClause,
   VOCABULARY_FIELDS,
   VOCABULARY_FILTERS,
   vocabularyFilterClause,
@@ -1558,10 +1562,76 @@ describe('constructed URLs', () => {
   it('exposes the fallback IIIF base', () => {
     expect(FALLBACK_IIIF_URL).toBe(IIIF);
   });
+
+  it('builds an image URL at any requested width', () => {
+    expect(iiifImageUrl(IIIF, 'abc', 557)).toBe(`${IIIF}/abc/full/557,/0/default.jpg`);
+  });
+});
+
+describe('sourceWidth', () => {
+  it.each([
+    [557, 557],
+    [1, 1],
+    [16_657, 16_657],
+  ])('reads %o as a source width', (value, expected) => {
+    expect(sourceWidth(value)).toBe(expected);
+  });
+
+  it.each([0, -557, 557.5, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 53, '557', null, undefined])(
+    'treats %o as no known width',
+    (value) => {
+      expect(sourceWidth(value)).toBeUndefined();
+    },
+  );
+});
+
+describe('unsizedUrlClause', () => {
+  it('names the one url of a single image', () => {
+    expect(unsizedUrlClause(1)).toBe(
+      'its url requests 843 px, which the museum refuses for a source narrower than that',
+    );
+  });
+
+  it.each([2, 100])('names the url of each of %i images', (images) => {
+    expect(unsizedUrlClause(images)).toBe(
+      'the url of each requests 843 px, which the museum refuses for a source narrower than that',
+    );
+  });
+});
+
+/**
+ * The museum's IIIF server refuses a size above the source (403) and redirects some 1686 px
+ * requests to the 843 px file, so `url` asks for at most the source width and `url_large` is
+ * offered only where a 1686 px image can exist.
+ */
+describe('iiifImageLinks', () => {
+  const at = (width: number) => `${IIIF}/img/full/${width},/0/default.jpg`;
+
+  it.each([
+    ['unknown', undefined, true, 843, true],
+    ['unknown, in copyright', undefined, false, 843, false],
+    ['zero, read as unknown', 0, true, 843, true],
+    ['fractional, read as unknown', 557.5, true, 843, true],
+    ['1 px', 1, true, 1, false],
+    ['557 px', 557, true, 557, false],
+    ['842 px', 842, true, 842, false],
+    ['843 px', 843, true, 843, false],
+    ['844 px', 844, true, 843, false],
+    ['1,685 px', 1685, true, 843, false],
+    ['1,686 px', 1686, true, 843, true],
+    ['1,686 px, in copyright', 1686, false, 843, false],
+    ['16,657 px', 16_657, true, 843, true],
+  ])('a source width %s', (_name, width, isPublicDomain, urlWidth, large) => {
+    expect(iiifImageLinks(IIIF, 'img', isPublicDomain, width)).toEqual({
+      url: at(urlWidth as number),
+      ...(large && { url_large: at(1686) }),
+      iiif_info_url: `${IIIF}/img/info.json`,
+    });
+  });
 });
 
 describe('buildImage', () => {
-  const thumbnail = { alt_text: 'A picture', width: 100, height: 80 };
+  const thumbnail = { alt_text: 'A picture', width: 3000, height: 2400 };
 
   it('is absent without an image id', () => {
     expect(buildImage(IIIF, undefined, true, thumbnail)).toBeUndefined();
@@ -1574,10 +1644,26 @@ describe('buildImage', () => {
       url_large: `${IIIF}/img/full/1686,/0/default.jpg`,
       iiif_info_url: `${IIIF}/img/info.json`,
       alt_text: 'A picture',
-      width: 100,
-      height: 80,
+      width: 3000,
+      height: 2400,
       rights: 'public_domain',
     });
+  });
+
+  it('requests the source width for a primary narrower than 843 px, with no large URL', () => {
+    expect(buildImage(IIIF, 'img', true, { width: 557, height: 768 })).toEqual({
+      url: `${IIIF}/img/full/557,/0/default.jpg`,
+      iiif_info_url: `${IIIF}/img/info.json`,
+      width: 557,
+      height: 768,
+      rights: 'public_domain',
+    });
+  });
+
+  it('withholds the large URL from a public-domain primary narrower than 1686 px', () => {
+    const image = buildImage(IIIF, 'img', true, { width: 1200, height: 900 });
+    expect(image?.url).toBe(`${IIIF}/img/full/843,/0/default.jpg`);
+    expect(image).not.toHaveProperty('url_large');
   });
 
   it('withholds the large URL from an in-copyright image', () => {
@@ -1607,8 +1693,10 @@ describe('buildImage', () => {
     expect(JSON.stringify(withLqip)).not.toContain('lqip');
   });
 
-  it('keeps a zero width as a real value', () => {
+  it('keeps a zero width as a real value, and builds the URLs as for an unknown width', () => {
     expect(buildImage(IIIF, 'img', true, { width: 0, height: 0 })).toMatchObject({
+      url: `${IIIF}/img/full/843,/0/default.jpg`,
+      url_large: `${IIIF}/img/full/1686,/0/default.jpg`,
       width: 0,
       height: 0,
     });
@@ -1818,7 +1906,6 @@ describe('withoutStopWords', () => {
     'monet the*',
     'monet the~1',
     'monet|the',
-    'monet (the)',
     'monet +the',
     `the${chars(0xa0)}monet`,
     "monet it,'s",
@@ -1841,6 +1928,53 @@ describe('withoutStopWords', () => {
   ])('leaves the stop words out of %j beside an operator-carrying word', (query, expected) => {
     expect(withoutStopWords(query)).toBe(expected);
   });
+
+  /** `simple_query_string` ends a word at `(` and `)`, so what touches one is a word of its own. */
+  const VOGUE = 'Black & White Vogue Cover';
+  it.each([
+    ...[',', ';', ':', '.', '!', '?', "'", '’', ',;'].map((mark) => [
+      `${VOGUE} (Jean Patchett)${mark} New York`,
+      'Black White Vogue Cover (Jean Patchett)New York',
+    ]),
+    [`${VOGUE} New York (Jean Patchett).`, 'Black White Vogue Cover New York (Jean Patchett)'],
+    [`${VOGUE} Jean Patchett), New York`, 'Black White Vogue Cover Jean Patchett)New York'],
+    [`${VOGUE} ,(Jean Patchett) New York`, 'Black White Vogue Cover(Jean Patchett) New York'],
+    [
+      "Henri Degas and His Niece Lucie Degas (The Artist's Uncle and Cousin)",
+      "Henri Degas His Niece Lucie Degas (Artist's Uncle Cousin)",
+    ],
+    ['(Monet), Chicago', '(Monet)Chicago'],
+    ['(bedroom), van gogh', '(bedroom)van gogh'],
+    ['monet (the)', 'monet ()'],
+    ['monet (the) chicago', 'monet () chicago'],
+    ['(Monet and the) Chicago', '(Monet) Chicago'],
+    ['(monet)the chicago', '(monet)chicago'],
+    ['the(monet)', '(monet)'],
+    ['((the monet))', '((monet))'],
+    ['monet -(the haystacks)', 'monet -(haystacks)'],
+    ['(monet) (the, manet)', '(monet) (manet)'],
+  ])('leaves a word beside a parenthesis out of %j as it would a spaced one', (query, expected) => {
+    expect(withoutStopWords(query)).toBe(expected);
+  });
+
+  it.each([
+    'Black White Vogue Cover [Jean Patchett], New York',
+    'Black White Vogue Cover (Jean Patchett) New York',
+    'Black White Vogue Cover (Jean Patchett New York',
+    'Black White Vogue Cover,(Jean Patchett) New York',
+    '(monet | manet) chicago',
+    '(monet | manet)chicago',
+  ])('sends %j byte for byte: no word beside its parenthesis is noise or a stop word', (query) => {
+    expect(withoutStopWords(query)).toBe(query);
+  });
+
+  it.each(['(the)', '(the),', '( the ) ,', '(The) & (of)'])(
+    'keeps %j, whose only term sits beside a parenthesis',
+    (query) => {
+      expect(classifyQuery(query)).toBe('terms');
+      expect(withoutStopWords(query)).toMatch(/the/i);
+    },
+  );
 
   it.each(['the | a', 'The | AN | of', 'the -', 'a + the', 'the  |  a  |  of'])(
     'sends %j unchanged when only operators would remain beside its stop words',
@@ -1928,6 +2062,91 @@ describe('withoutStopWords', () => {
   });
 });
 
+describe('artistMatchText', () => {
+  it.each([
+    ['the Monet', 'Monet'],
+    ['The Moros', 'Moros'],
+    ['An Te Liu', 'Te Liu'],
+    ['a Ge', 'Ge'],
+    ['The, Monet', 'Monet'],
+    ['& the Monet', 'Monet'],
+    ['Claude the Monet', 'Claude Monet'],
+    ['Master of Palanquinos', 'Master Palanquinos'],
+    ['Currier and Ives', 'Currier Ives'],
+    ['Israhel van Meckenem, the Younger', 'Israhel van Meckenem, Younger'],
+    ['Monet the', 'Monet'],
+    ['William Will', 'William'],
+    ['Currier & Ives', 'Currier Ives'],
+    ['The\tA.\nMoore', 'A.\nMoore'],
+  ])('leaves a leading article, later stop words, and lone punctuation out of %j', (name, sent) => {
+    expect(artistMatchText(name)).toBe(sent);
+  });
+
+  it.each([
+    'Will Wilson',
+    'WILL Simons',
+    'On Kawara',
+    'To Shi',
+    'Not Vital',
+    'A. Carter',
+    'a. duplessis',
+    'A. A. Moore',
+    'An. Example',
+    'Kenneth A. Schroeder',
+    'John J. A. Murphy',
+    'Master W A H',
+    'I A',
+    'Baudouine, Charles A.',
+    'Pieter Bruegel (the Elder),',
+    '"the Monet"',
+    'Claude "the" Monet',
+  ])('sends %j as typed: no word in it is one the rule leaves out', (name) => {
+    expect(artistMatchText(name)).toBe(name);
+  });
+
+  it.each(['The', 'of the', 'Will the', 'A.', 'the and of', '  The  '])(
+    'sends %j, stop words alone, as typed',
+    (name) => {
+      expect(artistMatchText(name)).toBe(name);
+    },
+  );
+
+  it('leaves the lone punctuation out of stop words alone', () => {
+    expect(artistMatchText('the &')).toBe('the');
+  });
+
+  // The every-field must clause keeps its own rule: its keyword fields would require `Will` and `A.`.
+  it.each([
+    ['Will Wilson', 'Wilson'],
+    ['A. Carter', 'Carter'],
+    ['Kenneth A. Schroeder', 'Kenneth Schroeder'],
+    ['Master W A H', 'Master W H'],
+    ['Pieter Bruegel (the Elder),', 'Pieter Bruegel (Elder)'],
+  ])('leaves withoutStopWords reading %j its own way', (name, sent) => {
+    expect(withoutStopWords(name)).toBe(sent);
+  });
+
+  it.each([
+    ['repeated leading articles', (n: number) => 'the '.repeat(Math.ceil(n / 4))],
+    ['repeated initials', (n: number) => 'A. '.repeat(Math.ceil(n / 3))],
+    [
+      'a name after a run of stop words',
+      (n: number) => `${'Will of '.repeat(Math.ceil(n / 8))}Wilson`,
+    ],
+    [
+      'one long word ending in punctuation',
+      (n: number) => `${'a'.repeat(n / 2)}${'.'.repeat(n / 2)}x`,
+    ],
+    ['an unterminated phrase', (n: number) => `"${'the '.repeat(Math.ceil(n / 4))}`],
+    ['noise words between words', (n: number) => 'a & '.repeat(Math.ceil(n / 4))],
+    ['openers before stop words', (n: number) => '(the '.repeat(Math.ceil(n / 5))],
+    ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
+    ['breaks throughout', (n: number) => '  \r\n'.repeat(Math.ceil(n / 4))],
+  ])('runs in linear time on %s', cpuTest, (_name, make) => {
+    expectLinearTime(make, artistMatchText);
+  });
+});
+
 describe('classifyQuery', () => {
   it.each(['*', ' * ', '\t*\n'])('reads %j as matching every record', (query) => {
     expect(classifyQuery(query)).toBe('match_all');
@@ -1987,6 +2206,18 @@ describe('classifyQuery', () => {
     expect(classifyQuery(query)).toBe('terms');
   });
 
+  it.each([
+    ['(*)', 'no_terms'],
+    ['(&),', 'no_terms'],
+    ['( ) ,', 'no_terms'],
+    ['-(*)', 'no_terms'],
+    ['(monet),', 'terms'],
+    ['(the)', 'terms'],
+    [',(©)', 'terms'],
+  ])('reads %j, words beside parentheses, as %s', (query, kind) => {
+    expect(classifyQuery(query)).toBe(kind);
+  });
+
   it.each(['-*', '*~', '* *', '&', '""', '& | *', '...'])(
     'leaves %j, a query withoutStopWords sends as typed, without a term',
     (query) => {
@@ -2001,6 +2232,13 @@ describe('classifyQuery', () => {
     ['syntax words only', (n: number) => '| '.repeat(Math.ceil(n / 2))],
     ['combining marks only', (n: number) => chars(0x301).repeat(n)],
     ['many noise phrases', (n: number) => '"&" '.repeat(Math.ceil(n / 4))],
+    ['openers before stop words, none closed', (n: number) => '(the '.repeat(Math.ceil(n / 5))],
+    [
+      'nested openers around a stop word',
+      (n: number) => `${'('.repeat(n / 2)}the${')'.repeat(n / 2)}`,
+    ],
+    ['closers each followed by punctuation', (n: number) => 'x),'.repeat(Math.ceil(n / 3))],
+    ['one unclosed opener before a long run', (n: number) => `(${'a'.repeat(n)}`],
     ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
     ['breaks throughout', (n: number) => '  \r\n'.repeat(Math.ceil(n / 4))],
   ])('runs in linear time on %s', cpuTest, (_name, make) => {

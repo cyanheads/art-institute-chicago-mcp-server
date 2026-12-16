@@ -21,6 +21,8 @@ import {
   pageWindow,
   quoteBlock,
   SEARCH_WINDOW,
+  sourceWidth,
+  unsizedUrlClause,
   VOCABULARY_FILTERS,
   vocabularyInput,
   windowNotices,
@@ -63,7 +65,7 @@ const SearchInput = z.object({
     'Text matched against titles, artists, descriptions, provenance, and other catalog fields; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. Supports "exact phrase", -exclude, and a | b. Needs a word or number; * alone matches every artwork.',
   ),
   artist: blankAsUnset(z.string().trim().max(120).optional()).describe(
-    'Artist or culture name matched against every credited artist. The museum ignores common English stop words such as the and of. All remaining words must match.',
+    'Artist or culture name matched against every credited artist. All words must match except punctuation standing alone, a leading The, A, or An, and common English stop words such as of and the after the first word; any other first word (Will Wilson) and the initial A or A. (William A. Davis) stay in the match.',
   ),
   artist_id: numberInput(z.number().int().positive().optional()).describe(
     'Agent id from artic_search_artists or an artist facet row; matches preferred and other credits.',
@@ -262,7 +264,7 @@ export const searchArtworks = tool('artic_search_artworks', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched, more pages exist, the page was shortened at match 1,000, the reachable window is exhausted, or has_image returned rows with no primary image.',
+        'Guidance when nothing matched, more pages exist, the page was shortened at match 1,000, the reachable window is exhausted, has_image returned rows with no primary image, or a row has an image of unknown width.',
       ),
   },
   errors: [
@@ -412,6 +414,14 @@ export const searchArtworks = tool('artic_search_artworks', {
     if (noPrimaryImage.length > 0) {
       fragments.push(
         `No primary image for id ${noPrimaryImage.map((row) => row.id).join(', ')}; artic_get_artworks returns a work's alternate views as alt_images.`,
+      );
+    }
+    const unsized = result.artworks.filter(
+      (row) => row.image && sourceWidth(row.image.width) === undefined,
+    );
+    if (unsized.length > 0) {
+      fragments.push(
+        `No width is recorded for the primary image of id ${unsized.map((row) => row.id).join(', ')}; ${unsizedUrlClause(unsized.length)}.`,
       );
     }
     if (hasAcquisitionRange) {

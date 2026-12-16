@@ -17,6 +17,8 @@ import { type AicServiceOptions, disposeAicService } from '@/services/aic/aic-se
 import { DESCRIPTION_ATTRIBUTION, PUBLICATION_CITATION } from '@/services/aic/artwork-records.js';
 import {
   hangingResponder,
+  IMAGES,
+  imageWidthsResponder,
   jsonResponder,
   queryParam,
   type Responder,
@@ -37,6 +39,7 @@ import {
   envelope,
   IIIF_URL,
   IMAGE_ID,
+  imageUuid,
   placeholderYearArtworkRecord,
   SECTION_LICENSE,
   searchEnvelope,
@@ -73,13 +76,15 @@ afterEach(() => {
 });
 
 /**
- * Installs a service routing `/artworks` to `artworks` and `/sounds/search` to
- * `sounds`; a call to an unrouted path fails the fetch.
+ * Installs a service routing `/artworks` to `artworks`, `/sounds/search` to
+ * `sounds`, and `/images/search` to `images` (by default every alternate 3,000
+ * px wide); a call to an unrouted path fails the fetch.
  */
 function serve(
   artworks: Responder | unknown[],
   sounds?: Responder | unknown[],
   options?: Partial<AicServiceOptions>,
+  images: Responder = imageWidthsResponder(() => 3000),
 ): FetchFake {
   const asResponder = (value: Responder | unknown[]): Responder =>
     Array.isArray(value) ? jsonResponder(envelope(value)) : value;
@@ -87,6 +92,7 @@ function serve(
     routedFetch({
       [ARTWORKS]: asResponder(artworks),
       ...(sounds ? { [SOUNDS]: asResponder(sounds) } : {}),
+      [IMAGES]: images,
     }),
     options,
   );
@@ -302,6 +308,54 @@ describe('artic://artworks/{id} read', () => {
       },
     ]);
     expect(artwork).not.toHaveProperty('image');
+  });
+
+  // The museum's IIIF server refuses a size above the source, so each URL asks for at most the source width.
+  it('sizes the primary by its thumbnail and each alternate by its /images width', async () => {
+    const at = (id: string, width: number) => `${IIIF_URL}/${id}/full/${width},/0/default.jpg`;
+    const fetchFake = serve(
+      [
+        artworkRecord(4, {
+          thumbnail: { width: 557, height: 768 },
+          alt_image_ids: [imageUuid(1), imageUuid(2)],
+        }),
+      ],
+      undefined,
+      undefined,
+      imageWidthsResponder((id) => (id === imageUuid(1) ? 545 : 1686)),
+    );
+    const body = await read('4');
+    expect(paths(fetchFake)).toEqual(['/artworks', '/images/search']);
+    expect(body.artwork.image).toMatchObject({ url: at(IMAGE_ID, 557) });
+    expect(body.artwork.image).not.toHaveProperty('url_large');
+    expect(body.artwork.alt_images).toEqual([
+      { url: at(imageUuid(1), 545), iiif_info_url: `${IIIF_URL}/${imageUuid(1)}/info.json` },
+      {
+        url: at(imageUuid(2), 843),
+        url_large: at(imageUuid(2), 1686),
+        iiif_info_url: `${IIIF_URL}/${imageUuid(2)}/info.json`,
+      },
+    ]);
+    expect(body).not.toHaveProperty('notice');
+  });
+
+  it('keeps the 843 px alternate URL with a notice when the widths cannot load', async () => {
+    serve(
+      [artworkRecord(3538, { is_public_domain: false, alt_image_ids: [imageUuid(1)] })],
+      undefined,
+      undefined,
+      jsonResponder({}, 500),
+    );
+    const body = await read('3538');
+    expect(body.artwork.alt_images).toEqual([
+      {
+        url: `${IIIF_URL}/${imageUuid(1)}/full/843,/0/default.jpg`,
+        iiif_info_url: `${IIIF_URL}/${imageUuid(1)}/info.json`,
+      },
+    ]);
+    expect(body.notice).toBe(
+      'The alternate image widths could not be loaded for artwork 3538; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.',
+    );
   });
 
   it('survives a record that carries nothing but an id', async () => {

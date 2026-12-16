@@ -270,6 +270,25 @@ export function searchCallOf(fetchFake: Mock<FetchFn>, call = 0): SearchCall {
 export const SOUNDS = '/api/v1/sounds/search';
 export const SECTIONS = '/api/v1/sections/search';
 export const TEXTS = '/api/v1/texts/search';
+/** Path of the search the artwork records size their alternate images through. */
+export const IMAGES = '/api/v1/images/search';
+
+/**
+ * Answers an `/images` id search with a record for each requested uuid, at the
+ * width `widthOf` gives it; a uuid it leaves undefined is not returned.
+ */
+export function imageWidthsResponder(widthOf: (id: string) => number | undefined): Responder {
+  return (url, init) => {
+    const body = (typeof init.body === 'string' ? JSON.parse(init.body) : searchBodyOf(url)) as {
+      query: { bool: { filter: [{ terms: { id: string[] } }] } };
+    };
+    const images = body.query.bool.filter[0].terms.id.flatMap((id) => {
+      const width = widthOf(id);
+      return width === undefined ? [] : [{ id, width }];
+    });
+    return jsonResponder(searchEnvelope(images))(url, init);
+  };
+}
 
 /** One search by id: the ids of its `id` terms filter and its field list. */
 export interface IdSearch<Id = string> {

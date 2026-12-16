@@ -24,8 +24,10 @@ import {
   behindFirewall,
   GET_QUERY_LIMIT,
   hangingResponder,
+  IMAGES,
   idSearchesOf,
   idsOfWidth,
+  imageWidthsResponder,
   jsonResponder,
   networkErrorResponder,
   queryParam,
@@ -65,6 +67,7 @@ import {
   envelope,
   IIIF_URL,
   IMAGE_ID,
+  imageUuid,
   inCopyrightArtworkRecord,
   NBSP,
   placeholderYearArtworkRecord,
@@ -114,8 +117,9 @@ afterEach(() => {
 });
 
 /**
- * Installs a service routing `/artworks` to `artworks` and `/sounds/search` to
- * `sounds`. A call to an unrouted path fails the fetch, so tests also assert
+ * Installs a service routing `/artworks` to `artworks`, `/sounds/search` to
+ * `sounds`, and `/images/search` to an answer sizing every alternate 3,000 px
+ * wide. A call to an unrouted path fails the fetch, so tests also assert
  * `paths()` to prove which routes were hit.
  */
 function serve(
@@ -129,6 +133,7 @@ function serve(
     routedFetch({
       [ARTWORKS]: asResponder(artworks),
       ...(sounds ? { [SOUNDS]: asResponder(sounds) } : {}),
+      [IMAGES]: imageWidthsResponder(() => 3000),
     }),
     options,
   );
@@ -477,6 +482,78 @@ describe('artic_get_artworks results', () => {
       if (!isPublicDomain) expect(text).not.toContain('1686');
     },
   );
+
+  // The museum's IIIF server refuses a size above the source and redirects some 1686 px requests.
+  describe('image URLs sized by the source width', () => {
+    const at = (id: string, width: number) => `${IIIF_URL}/${id}/full/${width},/0/default.jpg`;
+    const widths = new Map([
+      [imageUuid(1), 545],
+      [imageUuid(2), 1200],
+      [imageUuid(3), 16_657],
+    ]);
+    const serveSized = (images: Responder) =>
+      installAicService(
+        routedFetch({
+          [ARTWORKS]: jsonResponder(
+            envelope([
+              artworkRecord(4, {
+                thumbnail: { width: 557, height: 768 },
+                alt_image_ids: [imageUuid(1), imageUuid(2)],
+              }),
+              artworkRecord(28560, { alt_image_ids: [imageUuid(3)] }),
+            ]),
+          ),
+          [IMAGES]: images,
+        }),
+      );
+
+    it('requests the narrower source width and keeps url_large to sources 1686 px or wider, on both surfaces', async () => {
+      const fetchFake = serveSized(imageWidthsResponder((id) => widths.get(id)));
+      const result = await get({ ids: [4, 28560], sections: [], include_related_media: false });
+      const [narrow, wide] = structuredOf<GetRun>(result).artworks;
+      expect(paths(fetchFake)).toEqual(['/artworks', '/images/search']);
+      expect(narrow?.image).toMatchObject({ url: at(IMAGE_ID, 557), width: 557 });
+      expect(narrow?.image).not.toHaveProperty('url_large');
+      expect(narrow?.alt_images).toEqual([
+        { url: at(imageUuid(1), 545), iiif_info_url: `${IIIF_URL}/${imageUuid(1)}/info.json` },
+        { url: at(imageUuid(2), 843), iiif_info_url: `${IIIF_URL}/${imageUuid(2)}/info.json` },
+      ]);
+      expect(wide?.image).toMatchObject({ url: at(IMAGE_ID, 843), url_large: at(IMAGE_ID, 1686) });
+      expect(wide?.alt_images).toEqual([
+        {
+          url: at(imageUuid(3), 843),
+          url_large: at(imageUuid(3), 1686),
+          iiif_info_url: `${IIIF_URL}/${imageUuid(3)}/info.json`,
+        },
+      ]);
+      expect(structuredOf<GetRun>(result)).not.toHaveProperty('notice');
+      const text = markdownText(textOf(result));
+      expect(text).toContain(`display ${at(IMAGE_ID, 557)} · IIIF info`);
+      expect(text).toContain(`Alternate image 1: display ${at(imageUuid(1), 545)} · IIIF info`);
+      expect(text).toContain(`Alternate image 2: display ${at(imageUuid(2), 843)} · IIIF info`);
+      expect(text).toContain(
+        `Alternate image 1: display ${at(imageUuid(3), 843)} · large ${at(imageUuid(3), 1686)}`,
+      );
+      expect(text).not.toContain(at(imageUuid(2), 1686));
+    });
+
+    it('keeps the 843 px alternate URLs and says which artworks when the widths cannot load', async () => {
+      serveSized(jsonResponder({}, 500));
+      const result = await get({ ids: [4, 28560], sections: [], include_related_media: false });
+      const out = structuredOf<GetRun>(result);
+      expect(fieldOf<{ url_large?: string }[]>(out.artworks[0], 'alt_images')).toEqual([
+        expect.objectContaining({ url: at(imageUuid(1), 843), url_large: at(imageUuid(1), 1686) }),
+        expect.objectContaining({ url: at(imageUuid(2), 843), url_large: at(imageUuid(2), 1686) }),
+      ]);
+      expect(fieldOf<{ url: string }>(out.artworks[0], 'image').url).toBe(at(IMAGE_ID, 557));
+      const notice =
+        'The alternate image widths could not be loaded for artwork 4, 28560; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.';
+      expect(out.notice).toBe(notice);
+      expect(
+        result.content.some((block) => block.type === 'text' && block.text.includes(notice)),
+      ).toBe(true);
+    });
+  });
 
   it('survives a record that carries nothing but an id', async () => {
     serve([sparseArtworkRecord(5)]);
@@ -1332,11 +1409,12 @@ describe('artic_get_artworks publication sections and text documents', () => {
     return { primary: record.image.properties, alternate: record.alt_images.items.properties };
   };
 
-  it('describes the 843 px display URL on every image and the large URL for public domain only', () => {
+  it('describes the display URL as 843 px or the narrower source, and the large URL by its minimum source width and redirect', () => {
     for (const urls of Object.values(imageSchemas())) {
       expect(urls.url.description).toMatch(/^IIIF image 843 px wide/);
+      expect(urls.url.description).toContain('or the source width when the source is narrower');
       expect(urls.url_large.description).toBe(
-        'IIIF image 1686 px wide; present only for public-domain works.',
+        'IIIF image requested 1686 px wide; present only for public-domain works whose source is at least 1686 px wide or of unknown width. The museum may redirect it to the 843 px url.',
       );
     }
   });
