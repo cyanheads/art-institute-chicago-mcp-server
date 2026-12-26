@@ -9,6 +9,7 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
 import {
+  artistCreditPattern,
   artistMatchText,
   artworkIdItem,
   artworkWebUrl,
@@ -1864,6 +1865,27 @@ describe('withoutStopWords', () => {
   it.each(ENGLISH_STOP_WORDS)('leaves out %j beside another word', (word) => {
     expect(withoutStopWords(`monet ${word}`)).toBe('monet');
     expect(withoutStopWords(`${word.toUpperCase()} monet`)).toBe('monet');
+    expect(withoutStopWords(`monet+${word}`)).toBe('monet');
+    expect(withoutStopWords(`${word.toUpperCase()}+monet`)).toBe('monet');
+  });
+
+  it.each([
+    ['monet +the', 'monet'],
+    ['monet+ the', 'monet'],
+    ['monet + the', 'monet'],
+    ['monet++the+of', 'monet'],
+    ['the+old+the+guitarist', 'old+guitarist'],
+    ['(the+monet)+the', '(monet)'],
+    ['monet+the | manet', 'monet | manet'],
+    ['monet | the+manet', 'monet | manet'],
+    ['monet+the -haystacks', 'monet -haystacks'],
+    ['"the+artist"+the', '"the+artist"'],
+    ['the+"the artist"', '"the artist"'],
+    ['monet+it’s,', 'monet'],
+    ['monet+&+the', 'monet'],
+    ['monet\\\\+the', 'monet\\\\'],
+  ])('drops required stop words at AND joins in %j', (query, expected) => {
+    expect(withoutStopWords(query)).toBe(expected);
   });
 
   it.each([
@@ -1906,7 +1928,16 @@ describe('withoutStopWords', () => {
     'monet the*',
     'monet the~1',
     'monet|the',
-    'monet +the',
+    'monet +the*',
+    'monet+the~1',
+    'monet+-the',
+    'monet+manet',
+    'monet\\+the',
+    'monet "the+artist"',
+    'monet "the+artist',
+    'the+of',
+    '+the',
+    'C++',
     `the${chars(0xa0)}monet`,
     "monet it,'s",
     'those which I thee',
@@ -1976,7 +2007,7 @@ describe('withoutStopWords', () => {
     },
   );
 
-  it.each(['the | a', 'The | AN | of', 'the -', 'a + the', 'the  |  a  |  of'])(
+  it.each(['the | a', 'The | AN | of', 'the -', 'a + the', 'the  |  a  |  of', 'the++a | of'])(
     'sends %j unchanged when only operators would remain beside its stop words',
     (query) => {
       expect(withoutStopWords(query)).toBe(query);
@@ -2044,6 +2075,12 @@ describe('withoutStopWords', () => {
 
   it.each([
     ['repeated stop words', (n: number) => 'the '.repeat(Math.ceil(n / 4))],
+    ['AND joins', (n: number) => `monet+${'the+'.repeat(Math.ceil(n / 4))}artist`],
+    [
+      'a long separator before repeated stop words',
+      (n: number) => `water${' '.repeat(n / 2)}${'the '.repeat(n / 8)}lilies`,
+    ],
+    ['escaped joins', (n: number) => 'a\\+the+'.repeat(Math.ceil(n / 7))],
     [
       'one long word ending in punctuation',
       (n: number) => `${'a'.repeat(n / 2)}${','.repeat(n / 2)}x`,
@@ -2072,7 +2109,11 @@ describe('artistMatchText', () => {
     ['& the Monet', 'Monet'],
     ['Claude the Monet', 'Claude Monet'],
     ['Master of Palanquinos', 'Master Palanquinos'],
-    ['Currier and Ives', 'Currier Ives'],
+    ['Currier and Ives', 'Currier and Ives'],
+    ['the Pond and Pond', 'Pond and Pond'],
+    ['Pond and', 'Pond'],
+    ['Pond and Pond and', 'Pond and Pond'],
+    ['Caron a Lille', 'Caron a Lille'],
     ['Israhel van Meckenem, the Younger', 'Israhel van Meckenem, Younger'],
     ['Monet the', 'Monet'],
     ['William Will', 'William'],
@@ -2147,6 +2188,49 @@ describe('artistMatchText', () => {
   });
 });
 
+describe('artistCreditPattern', () => {
+  it.each([
+    ['The Currier\tAND\nIves', '(The )?Currier,? (and|\\&),? Ives\\.?'],
+    ['& Currier and Ives /', 'Currier,? (and|\\&),? Ives\\.?'],
+    ['Currier / and Ives the', 'Currier,? (and|\\&),? Ives\\.?'],
+    ['Currier and Ives &', 'Currier,? (and|\\&),? Ives\\.?'],
+    ['Caron a Lille the', 'Caron,? a,? Lille\\.?'],
+    ['Perkins and Will Partnership', 'Perkins,? (and|\\&),? Will,? Partnership\\.?'],
+    [
+      'Sackett & Wilhelms Litho. and Prt. Co.',
+      'Sackett,? \\&,? Wilhelms,? Litho\\.,? (and|\\&),? Prt\\.,? Co\\.',
+    ],
+    ['Skidmore, Owings and Merrill', 'Skidmore,? Owings,? (and|\\&),? Merrill\\.?'],
+    ['Morris and Co.', 'Morris,? (and|\\&),? Co\\.'],
+    ['Caron a Lille', 'Caron,? a,? Lille\\.?'],
+    ['A-B and (C.*)', 'A\\-B,? (and|\\&),? \\(C\\.\\*\\)\\.?'],
+    [
+      'Shreve, Crump and Low Department Store, Arts and Crafts Shop',
+      'Shreve,? Crump,? (and|\\&),? Low,? Department,? Store,? Arts,? (and|\\&),? Crafts,? Shop\\.?',
+    ],
+  ])('matches only whole credits for %j', (name, pattern) => {
+    expect(artistCreditPattern(name)).toBe(pattern);
+  });
+
+  it.each(['"Currier and Ives"', 'the and of', 'Caron A. Lille', 'A. Carter', 'Pond and'])(
+    'leaves %j to the ordinary match',
+    (name) => {
+      expect(artistCreditPattern(name)).toBeUndefined();
+    },
+  );
+
+  it.each([
+    ['many conjunctions', (n: number) => 'X and '.repeat(Math.ceil(n / 6))],
+    ['many initials', (n: number) => 'B A '.repeat(Math.ceil(n / 4))],
+    ['an open quote', (n: number) => `"X and ${'('.repeat(n)}`],
+    ['overlapping prefixes', (n: number) => ' andx'.repeat(Math.ceil(n / 5))],
+    ['one long line ending in a break', (n: number) => `X and ${'.'.repeat(n)}\ny`],
+    ['breaks throughout', (n: number) => `X a ${'  \r\n'.repeat(n / 4)}Y`],
+  ])('runs in linear time on %s', cpuTest, (_name, make) => {
+    expectLinearTime(make, artistCreditPattern);
+  });
+});
+
 describe('classifyQuery', () => {
   it.each(['*', ' * ', '\t*\n'])('reads %j as matching every record', (query) => {
     expect(classifyQuery(query)).toBe('match_all');
@@ -2162,6 +2246,8 @@ describe('classifyQuery', () => {
     '|',
     '()',
     '+ | -',
+    '* +',
+    '+ *',
     '&',
     '* &',
     '...',

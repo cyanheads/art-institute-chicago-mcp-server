@@ -68,10 +68,8 @@ export async function loadArtworkRecords(
   const batch = await service.getArtworks(attemptedIds, request.sections, ctx);
   /**
    * Every alternate's url needs its width, so the widths load whether or not related media does.
-   * It joins the pacer's queue after the linked kinds: each load ahead of them would spend one
-   * start gap of the margin their wait keeps over a rate-limit cooldown, so one 429 would cost a
-   * record its publication sections too. Queued last, it is the one a full queue drops first, and
-   * its alternates keep the 843 px url.
+   * Queue widths last so linked records get the remaining slots first when a burst is
+   * partly spent. Alternates can still use the 843 px url if the widths cannot load.
    */
   const [linked, widths] = await Promise.all([
     request.include_related_media ? attachLinkedRecords(batch.entries, ctx) : undefined,
@@ -190,8 +188,9 @@ function unsizedImageNotices(
 
   const notices: string[] = [];
   if (failed.length > 0) {
+    const single = failed.length === 1;
     notices.push(
-      `The alternate image widths could not be loaded for artwork ${failed.join(', ')}; the url of each of their alternate images ${UNSIZED_URL}. Call artic_get_artworks again to retry.`,
+      `The alternate image widths could not be loaded for ${single ? 'artwork' : 'artworks'} ${failed.join(', ')}; the url of each of ${single ? 'its' : 'their'} alternate images ${UNSIZED_URL}. Call artic_get_artworks again to retry.`,
     );
   }
   if (capped.length > 0) {

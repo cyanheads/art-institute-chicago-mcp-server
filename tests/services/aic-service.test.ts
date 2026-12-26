@@ -958,6 +958,17 @@ describe('AicService ranking text', () => {
   );
 
   it.each(endpoints)(
+    '%s handles AND joins only in every-field clauses, preserving the original ranking text',
+    async (name, _path, call, rest) => {
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+      const query = 'monet+the';
+      await call(service, query);
+      const must = name === 'searchAgents' ? query : 'monet';
+      expect(searchBodyOf(urlOfCall(fetch))).toEqual({ q: query, ...rest(must) });
+    },
+  );
+
+  it.each(endpoints)(
     '%s leaves lone punctuation out of an every-field must clause only, ranking on the query as typed',
     async (name, _path, call, rest) => {
       const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
@@ -2191,7 +2202,7 @@ describe('AicService pacer', () => {
       tooLate.pacer.dispose();
     });
 
-    // Below the 10 s rate-limit cooldown, so a cooldown drops the widths before any linked load.
+    // Below the 10 s base cooldown, so queued widths give way to linked loads.
     it('waits up to 9 seconds to load alternate image widths, then gives the slot up', async () => {
       const inTime = await behindOneStart(9_000);
       const loaded = inTime.service.getImageWidths([imageUuid(1)], makeCtx());
@@ -2315,6 +2326,68 @@ describe('AicService pacer', () => {
       expect(fetch).toHaveBeenCalledTimes(1);
       pacer.dispose();
     });
+  });
+
+  it('holds retries and new arrivals behind the production 429 cooldown', async () => {
+    vi.useFakeTimers();
+    const { service, fetch } = createTestService(
+      scriptedFetch(jsonResponder({}, 429), emptyResponder),
+      { productionPacer: true },
+    );
+    const first = service.getArtworks([1], [], makeCtx());
+    await vi.advanceTimersByTimeAsync(1);
+    const second = service.getArtworks([2], [], makeCtx());
+    await vi.advanceTimersByTimeAsync(9_998);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(2_001);
+    await Promise.all([first, second]);
+    expect(fetch).toHaveBeenCalledTimes(3);
+    service.dispose();
+  });
+
+  it('admits five starts every six seconds at the default rate across a minute boundary', async () => {
+    vi.useFakeTimers();
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), {
+      productionPacer: true,
+    });
+    const load = (id: number) => service.getArtworks([id], [], makeCtx());
+    const first = Promise.all([load(1), load(1), load(2), load(3), load(4), load(5)]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    await first;
+    await load(1);
+    for (let started = 5; started <= 50; started += 5) {
+      const next = Promise.all(Array.from({ length: 5 }, (_, i) => load(started + i + 1)));
+      await vi.advanceTimersByTimeAsync(5_999);
+      expect(fetch).toHaveBeenCalledTimes(started);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(fetch).toHaveBeenCalledTimes(started + 5);
+      await next;
+    }
+    service.dispose();
+  });
+
+  it('keeps the minute limit when a burst would cross a six-request budget', async () => {
+    vi.useFakeTimers();
+    const { service, fetch } = createTestService(scriptedFetch(emptyResponder), {
+      productionPacer: true,
+      requestsPerMinute: 6,
+    });
+    const load = (id: number) => service.getArtworks([id], [], makeCtx());
+    const first = Promise.all([1, 2, 3, 4, 5].map(load));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fetch).toHaveBeenCalledTimes(5);
+    await first;
+    await vi.advanceTimersByTimeAsync(49_999);
+    const next = Promise.all([load(6), load(7)]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(6);
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(fetch).toHaveBeenCalledTimes(6);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(fetch).toHaveBeenCalledTimes(7);
+    await next;
+    service.dispose();
   });
 
   it('builds a production pacer from requestsPerMinute when none is injected', async () => {

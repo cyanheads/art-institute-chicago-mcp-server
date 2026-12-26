@@ -139,7 +139,7 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
       'Exact museum agent id, from artic_search_artists or an artwork artist_id; matches recorded exhibition relationships. Combined with every other condition using AND.',
     ),
     query: blankAsUnset(z.string().trim().max(200).optional()).describe(
-      'Text matched against exhibition titles, descriptions, and other fields; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. Needs a word or number; * alone matches every exhibition.',
+      'Text matched against exhibition titles, descriptions, and other fields; all terms must match by default. With other terms, ignores common words such as the and of (even after +) and punctuation standing alone such as & outside quotes. Needs a word or number; * alone matches every exhibition.',
     ),
     when: blankAsUnset(z.enum(WHEN).default('any')).describe(
       'current: open today; upcoming: opens after today; past: closed before today; any: no date condition. A show with no recorded closing date is past when marked Closed, else current from its opening.',

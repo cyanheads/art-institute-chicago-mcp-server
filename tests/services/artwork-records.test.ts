@@ -1258,8 +1258,8 @@ describe('loadArtworkRecords', () => {
       artworkRecord(id, { alt_image_ids: alternates, ...overrides });
     const imageIdsRequested = (fetch: ReturnType<typeof routedFetch>): string[][] =>
       idSearchesOf(fetch, IMAGES).map(({ ids }) => ids);
-    const widthsFailed = (artworks: string) =>
-      `The alternate image widths could not be loaded for artwork ${artworks}; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.`;
+    const widthsFailed =
+      'The alternate image widths could not be loaded for artwork 1; the url of each of its alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.';
 
     it('sizes each alternate by its /images width: 843 px or the narrower source, url_large from 1686 px', async () => {
       const widths: [string, number][] = [
@@ -1392,10 +1392,35 @@ describe('loadArtworkRecords', () => {
       expect(result.artworks[0]?.publication_sections).toHaveLength(1);
     });
 
-    /**
-     * At the default rate one 429 closes the pacer for 10 s, and a linked load waits at most 12 s for
-     * a slot, so each load queued ahead of the linked ones costs them a 1.2 s start gap of that margin.
-     */
+    it('spends a four-request budget on the listing and linked records before widths', async () => {
+      vi.useFakeTimers();
+      try {
+        const fetch = routedFetch({
+          [ARTWORKS]: jsonResponder(
+            envelope([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }]),
+          ),
+          [SOUNDS]: soundsResponder([1]),
+          [SECTIONS]: sectionsResponder([1]),
+          [TEXTS]: textsResponder([1]),
+          [IMAGES]: widthsResponder([[imageUuid(1), 545]]),
+        });
+        initAicService({
+          contact: 'https://example.test/contact',
+          version: TEST_VERSION,
+          fetch,
+          requestsPerMinute: 4,
+        });
+        const pending = loadArtworkRecords(request([1]), createMockContext());
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pathsRequested(fetch)).toEqual([ARTWORKS, SOUNDS, SECTIONS, TEXTS]);
+        const { artworks, notices } = await pending;
+        expect(artworks[0]?.alt_images).toEqual([unsized(imageUuid(1))]);
+        expect(notices).toEqual([widthsFailed]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('leaves a record its first two linked kinds through one rate limit, as a record without alternates keeps them', async () => {
       vi.useFakeTimers();
       try {
@@ -1419,13 +1444,15 @@ describe('loadArtworkRecords', () => {
           }),
           requestsPerMinute: 50,
         });
-        let settled = false;
         const pending = loadArtworkRecords(request([1], { sections: [] }), createMockContext());
-        pending.finally(() => {
-          settled = true;
-        });
-        while (!settled) await vi.advanceTimersByTimeAsync(100);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(secondary).toBe(4);
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(secondary).toBe(4);
+        await vi.advanceTimersByTimeAsync(1);
+        expect(secondary).toBe(5);
         const { artworks } = await pending;
+        expect(artworks[0]?.alt_images?.[0]?.url).toBe(at(imageUuid(1), 545));
         expect(artworks[0]?.related_media?.map((media) => media.type)).toContain('sound');
         expect(artworks[0]?.publication_sections).toHaveLength(1);
       } finally {
@@ -1559,12 +1586,22 @@ describe('loadArtworkRecords', () => {
             undefined,
             [unsized(imageUuid(3), false)],
           ]);
-          expect(result.notices).toEqual([widthsFailed('1, 3')]);
+          expect(result.notices).toEqual([
+            'The alternate image widths could not be loaded for artworks 1, 3; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.',
+          ]);
           expect(warningsOf(ctx)).toEqual([
             'Linked alternate image widths could not be loaded; returning records without them',
           ]);
         },
       );
+
+      it('counts affected artworks, not requested ids or alternate images', async () => {
+        setupLinked([withAlternates(1, [imageUuid(1), imageUuid(2)]), artworkRecord(3)], {
+          images: jsonResponder({}, 503),
+        });
+        const result = await loadArtworkRecords(request([1, 3]), createMockContext());
+        expect(result.notices).toEqual([widthsFailed]);
+      });
 
       it('degrades alone: the linked records still attach, and its notice follows theirs', async () => {
         setupLinked([{ ...linkedArtwork(1), alt_image_ids: [imageUuid(1)] }], {
@@ -1579,7 +1616,7 @@ describe('loadArtworkRecords', () => {
         expect(result.notices).toEqual([
           'No artwork exists for id 7; find ids with artic_search_artworks.',
           degradedNotice,
-          widthsFailed('1'),
+          widthsFailed,
         ]);
       });
 

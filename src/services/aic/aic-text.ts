@@ -723,11 +723,12 @@ const STOP_WORDS = new Set([
 
 /**
  * A query split the way `simple_query_string` reads it: a `"`-quoted phrase (an
- * unterminated quote runs to the end), `(` or `)`, a word, or a run of the
- * parser's whitespace (space, tab, CR, LF). The parser ends a word at a
- * parenthesis, so `(The` holds the word `The` and `Patchett),` the word `,`.
+ * unterminated quote runs to the end), a parenthesis, a word, or a run of AND
+ * separators (whitespace and plus signs). A backslash quotes the next character
+ * in a word or phrase, so an escaped plus does not split a literal term.
  */
-const QUERY_TOKENS = /"[^"]*(?:"|$)|[()]|[^ \t\n\r"()]+|[ \t\n\r]+/g;
+const QUERY_TOKENS =
+  /"[^"\\]*(?:\\[\s\S][^"\\]*)*\\?"?|[()]|(?:[^ \t\n\r"()+\\]|\\[\s\S])+|\\|[+ \t\n\r]+/g;
 
 /**
  * A name split into its words as typed: a `"`-quoted phrase, a word, or a run of
@@ -744,7 +745,10 @@ const stopWordBase = (token: string) => STOP_WORD_FORM.exec(token)?.[1]?.toLower
 
 const isStopWord = (token: string) => STOP_WORDS.has(stopWordBase(token) ?? '');
 
-const isQueryWhitespace = (token: string | undefined) => /^[ \t\n\r]/.test(token ?? '');
+const isQueryWhitespace = (token: string | undefined) => /^[ \t\n\r]+$/.test(token ?? '');
+
+/** An explicit AND and any whitespace beside it form one separator. */
+const isAndJoin = (token: string | undefined) => /^[ \t\n\r]*\+/.test(token ?? '');
 
 /**
  * A letter, a number, or a symbol such as `©`, `★`, or an emoji. The index keeps
@@ -756,7 +760,7 @@ const isQueryWhitespace = (token: string | undefined) => /^[ \t\n\r]/.test(token
 const TERM_CHARACTER = /[\p{L}\p{N}\p{So}\p{Extended_Pictographic}]/u;
 
 /** A word made only of `simple_query_string` syntax: AND, NOT, OR, and grouping. */
-const SYNTAX_WORD = /^[+|\-()]+$/;
+const SYNTAX_WORD = /^[+|\-() \t\n\r]+$/;
 
 /**
  * What one `QUERY_TOKENS` token is to the search. A `term` is a word or quoted
@@ -791,20 +795,30 @@ export function classifyQuery(query: string): 'terms' | 'match_all' | 'no_terms'
 
 /**
  * `tokens` without each token `drop` selects, by the token and its index, each
- * with the whitespace after it (or, at the end, before it), when a term remains;
- * else `tokens` as given.
+ * with one adjacent separator when a term remains. Prefer a preceding explicit
+ * AND so removing a term before an OR or exclusion never leaves a dangling plus.
  */
-function leaveOut(tokens: string[], drop: (token: string, index: number) => boolean): string[] {
+function leaveOut(
+  tokens: string[],
+  drop: (token: string, index: number) => boolean,
+  mode: 'name' | 'query' = 'name',
+): string[] {
   const kept: string[] = [];
   let dropped = false;
+  let afterAnd = false;
   for (let index = 0; index < tokens.length; index++) {
     const token = tokens[index] ?? '';
     if (!drop(token, index)) {
       kept.push(token);
+      afterAnd = mode === 'query' && isAndJoin(token);
       continue;
     }
     dropped = true;
-    if (isQueryWhitespace(tokens[index + 1])) index++;
+    const next = tokens[index + 1];
+    if (afterAnd) {
+      kept.pop();
+      afterAnd = false;
+    } else if (isQueryWhitespace(next) || (mode === 'query' && isAndJoin(next))) index++;
     else if (isQueryWhitespace(kept.at(-1))) kept.pop();
   }
   return dropped && kept.some(isTerm) ? kept : tokens;
@@ -818,8 +832,8 @@ function leaveOut(tokens: string[], drop: (token: string, index: number) => bool
  * either left in the AND clause empties the search. First each noise word
  * outside a quoted phrase (`&`, `/`, `—`, `-*`; see `queryTokenKind`) is left
  * out, then each word that is a stop word, ignoring case, trailing `,;:.!?`, and a
- * trailing `'s` or `’s`; each goes with the whitespace after it (or, at the
- * end, before it), and each step applies only when a term remains. A word ends
+ * trailing `'s` or `’s`. A required word joined with + counts like a spaced
+ * one. Each step applies only when a term remains. A word ends
  * at a parenthesis as the parser's does (`QUERY_TOKENS`), and the parentheses
  * stay: `(Jean Patchett), New York` sends `(Jean Patchett)New York`. Phrases,
  * syntax words, and words carrying an operator (`-the`, `the*`, `monet|the`)
@@ -828,7 +842,7 @@ function leaveOut(tokens: string[], drop: (token: string, index: number) => bool
  */
 export function withoutStopWords(query: string): string {
   const tokens = query.match(QUERY_TOKENS) ?? [];
-  return leaveOut(leaveOut(tokens, isNoiseWord), isStopWord).join('');
+  return leaveOut(leaveOut(tokens, isNoiseWord, 'query'), isStopWord, 'query').join('');
 }
 
 /** Articles a credit seldom starts with, left out as a bare first word (`the Monet`). */
@@ -842,20 +856,56 @@ const LEADING_ARTICLES = new Set(['the', 'a', 'an']);
  * words as typed, periods included (`NAME_WORDS`), and its noise words are left
  * out as `withoutStopWords` leaves them. Then the first word goes only when it is
  * a bare `the`, `a`, or `an`, and a later word only when it is a stop word other
- * than the initial `a` or `A.`; each goes with the whitespace after it (or, at
+ * than an inner `and` or the initial `a` or `A.`; each goes with the whitespace after it (or, at
  * the end, before it). A name of stop words alone keeps them. The cost: a credit
  * that holds a dropped word matches every credit sharing its other words (`The
- * Moros` 13 works for its 2, `Pond and Pond` 20 for 2).
+ * Moros` 13 works for its 2).
  */
 export function artistMatchText(name: string): string {
   const words = leaveOut(name.match(NAME_WORDS) ?? [], isNoiseWord);
   if (!words.some((word) => isTerm(word) && !isStopWord(word))) return words.join('');
   const first = words.findIndex((word) => !isQueryWhitespace(word));
+  const last = words.findLastIndex(isTerm);
   return leaveOut(words, (word, index) => {
     const base = stopWordBase(word);
     if (base === undefined || !STOP_WORDS.has(base)) return false;
-    return index === first ? LEADING_ARTICLES.has(base) && !word.includes('.') : base !== 'a';
+    if (index === first) return LEADING_ARTICLES.has(base) && !word.includes('.');
+    return base !== 'a' && !(base === 'and' && index < last);
   }).join('');
+}
+
+/**
+ * Whole-credit alternative for the museum's `Currier & Ives` and `Caron à Lille`.
+ * The keyword index folds à to a. Keep the credit's other words (even `Will`
+ * in `Perkins & Will, Architects`), with optional commas and a final period
+ * (`Skidmore, Owings & Merrill`, `Morris & Co.`). Lucene matches the whole
+ * keyword, so no variant can match a longer credit or discard an initial.
+ */
+export function artistCreditPattern(name: string): string | undefined {
+  if (!/\s(?:and|a)\s/i.test(name)) return;
+  // Keep an internal & in mixed credits (Sackett & Wilhelms Litho. & Prt. Co.).
+  const tokens = (name.match(NAME_WORDS) ?? []).filter((word) => word === '&' || isTerm(word));
+  const firstTerm = tokens.findIndex(isTerm);
+  const lastTerm = tokens.findLastIndex(
+    (word) => isTerm(word) && (!isStopWord(word) || stopWordBase(word) === 'a'),
+  );
+  const words = tokens.slice(firstTerm, lastTerm + 1);
+  if (!words.some((word) => !isStopWord(word) && isTerm(word))) return;
+  let alternate = false;
+  const parts = words.map((word, index) => {
+    const lower = word.toLowerCase();
+    if (index > 0 && index < words.length - 1 && (lower === 'and' || lower === 'a')) {
+      alternate = true;
+      if (lower === 'and') return '(and|\\&)';
+    }
+    const literal = word.endsWith(',') ? word.slice(0, -1) : word;
+    return Array.from(literal, regexLiteral).join('');
+  });
+  if (!alternate) return;
+  const first = parts[0];
+  const prefix = first && LEADING_ARTICLES.has(first.toLowerCase()) ? `(${parts.shift()} )?` : '';
+  const suffix = parts.at(-1)?.endsWith('.') ? '' : '\\.?';
+  return `${prefix}${parts.join(',? ')}${suffix}`;
 }
 
 // --- Vocabulary routing ------------------------------------------------------

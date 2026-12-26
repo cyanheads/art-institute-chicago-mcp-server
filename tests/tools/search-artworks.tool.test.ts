@@ -20,6 +20,7 @@ import {
   hangingResponder,
   jsonResponder,
   numberedSearch,
+  POST_BODY_LIMIT,
   type Responder,
   scriptedFetch,
   searchBodyOf,
@@ -684,6 +685,7 @@ describe('artic_search_artworks request', () => {
     ['two stop words alone', 'of the', 'of the'],
     ['stop words alone, led by one the index requires', 'Will the', 'Will the'],
     ['a quoted name', '"the Monet"', '"the Monet"'],
+    ['a quoted conjunction', '"Pond and Pond"', '"Pond and Pond"'],
     // A match clause reads no parentheses, so a word beside one is the word the credit holds.
     [
       'a stop word beside a parenthesis',
@@ -698,15 +700,17 @@ describe('artic_search_artworks request', () => {
     ]);
   });
 
-  // The museum's analyzer requires a leading or inner stop word in artist_titles and ignores a
-  // trailing one: `the Monet` matched nothing while `Monet the` matched Monet's 46 works. A leading
-  // article and later stop words go; a leading `Will` and the initial `A` stay, since a credit
-  // holding them (`Will Wilson`, `Kenneth A. Schroeder`) matches only its own works with them.
+  /**
+   * The analyzer requires leading and inner stop words but ignores a trailing one.
+   * Keep words identifying a credit (Will, an initial A, an inner and), while a
+   * leading article would prevent `the Monet` from matching Monet's works.
+   */
   it.each([
     ['a leading article', 'the Monet', 'Monet'],
     ['a stop word inside the name', 'Claude the Monet', 'Claude Monet'],
     ['a credited stop word', 'Master of Palanquinos', 'Master Palanquinos'],
     ['a trailing stop word', 'Monet the', 'Monet'],
+    ['a trailing conjunction', 'Monet and', 'Monet'],
     ['punctuation standing alone', 'Currier & Ives', 'Currier Ives'],
   ])('leaves %s out of the artist match', async (_name, artist, sent) => {
     const fetchFake = emptyResults();
@@ -720,13 +724,91 @@ describe('artic_search_artworks request', () => {
     ['a leading Will', 'Will Wilson'],
     ['a leading initial A.', 'A. Carter'],
     ['a middle initial A.', 'Kenneth A. Schroeder'],
-    ['an inner initial A without its period', 'Master W A H'],
   ])('keeps %s in the artist match', async (_name, artist) => {
     const fetchFake = emptyResults();
     await search({ artist });
     expect(filtersOf(fetchFake)).toEqual([
       { match: { artist_titles: { query: artist, operator: 'and' } } },
     ]);
+  });
+
+  it.each([
+    ['Pond and Pond', 'Pond,? (and|\\&),? Pond\\.?'],
+    ['Currier AND Ives', 'Currier,? (and|\\&),? Ives\\.?'],
+    ['Caron a Lille', 'Caron,? a,? Lille\\.?'],
+    ['Master W A H', 'Master,? W,? A,? H\\.?'],
+  ])('keeps every word of %s and checks the whole credit', async (artist, value) => {
+    const fetchFake = emptyResults();
+    const result = await search({ artist, artist_id: 36231, limit: 0 });
+    expect(filtersOf(fetchFake)).toEqual([
+      {
+        bool: {
+          should: [
+            { match: { artist_titles: { query: artist, operator: 'and' } } },
+            { regexp: { 'artist_titles.keyword': { value, case_insensitive: true } } },
+          ],
+        },
+      },
+      { term: { artist_ids: 36231 } },
+    ]);
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+    expect(structuredOf<SearchRun>(result)).toMatchObject({ totalCount: 0, artworks: [] });
+    expect(contentText(result)).toContain('No artworks matched');
+  });
+
+  it('keeps a whole-credit alternate at the page cap alongside a required query word', async () => {
+    const fetchFake = installAicService(scriptedFetch(numberedSearch(113, artworkRecord)));
+    const result = await search({ artist: 'Morris and Co', query: 'morris+the', limit: 100 });
+    expect(bodyOf(fetchFake)).toMatchObject({
+      query: {
+        bool: {
+          must: [{ simple_query_string: { query: 'morris' } }],
+          filter: [
+            {
+              bool: {
+                should: [
+                  { match: { artist_titles: { query: 'Morris and Co' } } },
+                  { regexp: { 'artist_titles.keyword': { value: 'Morris,? (and|\\&),? Co\\.?' } } },
+                ],
+              },
+            },
+          ],
+        },
+      },
+    });
+    expect(structuredOf<SearchRun>(result)).toMatchObject({ shown: 100, next_page: 2 });
+    expect(contentText(result)).toContain('**Next page:** 2');
+  });
+
+  it('retains the artist facet past the last Pond and Pond match without widening the filter', async () => {
+    const fetchFake = serve(
+      searchEnvelope([], 2, {
+        aggregations: {
+          artist: {
+            buckets: [{ key: 20788, doc_count: 2, label: { hits: { hits: [] } } }],
+            sum_other_doc_count: 0,
+          },
+        },
+      }),
+    );
+    const result = await search({
+      artist: 'Pond and Pond',
+      page: 2,
+      limit: 10,
+      facets: ['artist'],
+    });
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+    expect(filtersOf(fetchFake)).toHaveProperty(
+      '0.bool.should.0.match.artist_titles.query',
+      'Pond and Pond',
+    );
+    expect(structuredOf<SearchRun>(result)).toMatchObject({
+      totalCount: 2,
+      artworks: [],
+      facets: { artist: [{ artist_id: 20788, count: 2 }] },
+    });
+    expect(contentText(result)).toContain('past the last match');
+    expect(contentText(result)).toContain('20788');
   });
 
   it('adds overlap ranges plus the placeholder-year bounds for a year span', async () => {
@@ -943,7 +1025,7 @@ describe('artic_search_artworks acquisition_year', () => {
   it('describes artist stop words and the unrecorded-year route on the acquired bounds', () => {
     const shape = searchArtworks.input.shape;
     expect(shape.artist.description).toContain(
-      'All words must match except punctuation standing alone, a leading The, A, or An, and common English stop words such as of and the after the first word; any other first word (Will Wilson) and the initial A or A. (William A. Davis) stay in the match.',
+      'All words must match except standalone punctuation, a leading The, A or An, and later stop words such as of and the. Other first words (Will Wilson), an inner "and" and the initial A or A. (William A. Davis) stay in the match. For a whole credit, "and" also matches & and bare "a" matches à.',
     );
     for (const bound of [shape.acquired_from, shape.acquired_to]) {
       expect(bound.description).toContain(
@@ -2383,6 +2465,105 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
     expect(getBytes(fetchFake)).toBe(2328);
     expect(sent.body).toMatchObject({ q: LONG_SEARCH.query, limit: 12 });
     expect(Object.keys(sent.body.aggs as object)).toHaveLength(7);
+  });
+
+  const wideSearch = (casePairs: number) => ({
+    ...Object.fromEntries(
+      VOCABULARY_FILTERS.map((name, i) => [name, (i < casePairs ? 'Ä' : '水').repeat(120)]),
+    ),
+    artist: `水 and ${'水'.repeat(114)}`,
+    artist_id: 998877,
+    year_from: -7000,
+    year_to: 1995,
+    acquired_from: 1900,
+    acquired_to: 1995,
+    acquisition_year: 'recorded',
+    provenance: 'unrecorded',
+    has_sound: true,
+    has_image: true,
+    public_domain_only: true,
+    on_view_only: true,
+    limit: 100,
+    page: 10,
+  });
+
+  it('keeps every filter, facet and ranking term when a whole credit fills the POST body', async () => {
+    const facets = [...VOCABULARY_FILTERS, 'artist'];
+    const aggregations = Object.fromEntries(
+      facets.map((name) => [name, { buckets: [], sum_other_doc_count: 0 }]),
+    );
+    const fetchFake = installAicService(
+      scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([], 0, { aggregations })))),
+    );
+    const query = '水'.repeat(200);
+    const input = { ...wideSearch(1), query, facets };
+    const { artist } = input;
+    const result = await search(input);
+    expect(structuredOf<SearchRun>(result)).toMatchObject({ totalCount: 0, artworks: [] });
+    expect(contentText(result)).toContain('No artworks matched');
+    const sent = searchCallOf(fetchFake);
+    expect(sent.method).toBe('POST');
+    expect(Buffer.byteLength(String(sent.init.body))).toBeLessThan(POST_BODY_LIMIT);
+    const url = new URL(sent.url);
+    expect(url.search.length - 1).toBeLessThanOrEqual(2048);
+    const options = JSON.parse(url.searchParams.get('params') ?? 'null');
+    expect(options).toMatchObject({ fields: FIELDS, page: 10, limit: 100 });
+    expect(Object.keys(options.aggs)).toEqual(facets);
+    expect(sent.body).toMatchObject({
+      q: query,
+      query: {
+        bool: {
+          must: [{ simple_query_string: { query } }],
+          filter: expect.arrayContaining([
+            {
+              bool: {
+                should: [
+                  { match: { artist_titles: { query: artist, operator: 'and' } } },
+                  {
+                    regexp: {
+                      'artist_titles.keyword': expect.objectContaining({ case_insensitive: true }),
+                    },
+                  },
+                ],
+              },
+            },
+            { term: { artist_ids: 998877 } },
+          ]),
+        },
+      },
+    });
+    await search(input);
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([0, 2])(
+    'never guesses a result when the filters alone exceed the POST limit (superset %i)',
+    async (total) => {
+      const fetchFake = installAicService(
+        scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([], total)))),
+      );
+      const result = await search(wideSearch(7));
+      expect(searchCallOf(fetchFake).body).toMatchObject({ limit: 0 });
+      if (total === 0) {
+        expect(structuredOf<SearchRun>(result)).toMatchObject({ totalCount: 0, artworks: [] });
+        expect(contentText(result)).toContain('No artworks matched');
+        expect(fetchFake).toHaveBeenCalledTimes(1);
+      } else {
+        expect(errorOf(result).data.reason).toBe('request_blocked');
+        expect(contentText(result)).toContain('Recovery:');
+        expect(fetchFake).toHaveBeenCalledTimes(2);
+      }
+    },
+  );
+
+  it('surfaces an unreadable oversized-search count instead of reporting no matches', async () => {
+    const fetchFake = installAicService(scriptedFetch(jsonResponder({ data: [] })));
+    const result = await search(wideSearch(7));
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(result.structuredContent).toMatchObject({ error: { data: { retryAttempts: 3 } } });
+    expect(result.structuredContent).not.toHaveProperty('totalCount');
+    expect(contentText(result)).toContain('unreadable response');
+    expect(fetchFake).toHaveBeenCalledTimes(3);
   });
 
   it('reports markup in a posted search as request_blocked with its recovery', async () => {

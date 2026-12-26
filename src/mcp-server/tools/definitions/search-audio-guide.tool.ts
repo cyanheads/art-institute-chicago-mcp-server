@@ -39,7 +39,7 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
       .min(1)
       .max(200)
       .describe(
-        "Text matched against stop titles and transcripts; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. An artwork's title or the artist's surname works well. Needs a word or number; * alone matches every stop.",
+        "Text matched against stop titles and transcripts; all terms must match by default. With other terms, ignores common words such as the and of (even after +) and punctuation standing alone such as & outside quotes. An artwork's title or the artist's surname works well. Needs a word or number; * alone matches every stop.",
       ),
     page: numberInput(z.number().int().min(1).max(1000).default(1)).describe(
       'Page to return (1-based). A page must start within the first 1,000 matches; one that crosses match 1,000 holds only the rows up to it.',

@@ -4,7 +4,7 @@ description: Gates and workflows for the artic_* tools over the Art Institute of
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.5"
+  version: "1.6"
 ---
 
 ## Scope
@@ -36,7 +36,9 @@ The Art Institute of Chicago's own public API, keyless: its artworks, the artist
 
 **Exhibition `status` does not mean current.** Shows that closed years ago can still read `Confirmed`. Use `when` (current, upcoming, past) or the date range instead. An exhibition row with no `end` has no recorded closing date, which is not the same as still open. `when` and the date filters read `status` only for those rows: one marked `Closed` counts as past (a window reads it as running on its opening date alone), and any other runs on from its opening. A row with no `start` is never current or upcoming, and a row with no dates at all matches no window, so a date search is not proof a show did not happen.
 
-**Stop words in names and titles.** Artist search ignores common English stop words. With `artists_only: false`, `Palanquinos the` finds *Master of Palanquinos*. Artwork, exhibition and audio searches drop standalone words such as `the`, `of` and `a`, and punctuation standing alone such as `&`, when other terms remain. `The Old Guitarist` searches `Old Guitarist` and `Currier & Ives` searches `Currier Ives`. Words inside a quoted phrase stay. A word touching a parenthesis counts as its own word, and the parentheses stay: `(Jean Patchett), New York` searches `(Jean Patchett)New York`. A query needs a word or number: punctuation alone is refused, and `*` alone matches everything, so use it to list by the other filters.
+**Stop words in names and titles.** Artist search ignores common English stop words. With `artists_only: false`, `Palanquinos the` finds *Master of Palanquinos*. Artwork, exhibition and audio searches drop standalone words such as `the`, `of` and `a`, and punctuation standing alone such as `&`, when other terms remain. `The+Old+Guitarist` and `The Old Guitarist` both require `Old` and `Guitarist` and `Currier & Ives` searches `Currier Ives`. Words inside a quoted phrase stay. A word touching a parenthesis counts as its own word, and the parentheses stay: `(Jean Patchett), New York` searches `(Jean Patchett)New York`. A query needs a word or number: punctuation alone is refused, and `*` alone matches everything, so use it to list by the other filters.
+
+**Firm names in `artist`.** Keep the conjunction. `Pond and Pond` distinguishes the firm from Clayton Pond. For a complete credit, `Currier and Ives` also finds `Currier & Ives`. Use `artist_id` from the artist facet to follow one credit across searches.
 
 **Acquisition years are fiscal years, and many works have none.** `acquisition_fiscal_year` is the fiscal year the museum acquired the work. The year that starts `main_reference_number` cannot establish it (accession 1985.1103 carries fiscal year 2006), and it is absent when unrecorded. `acquired_from` and `acquired_to` never match a work without one, so a count under them is a floor, not the full set; the response notice says so. `sort: acquired_desc` lists recent acquisitions first and `acquired_asc` oldest first, both with unrecorded works last.
 

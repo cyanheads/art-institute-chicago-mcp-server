@@ -354,7 +354,7 @@ describe('artic://artworks/{id} read', () => {
       },
     ]);
     expect(body.notice).toBe(
-      'The alternate image widths could not be loaded for artwork 3538; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.',
+      'The alternate image widths could not be loaded for artwork 3538; the url of each of its alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.',
     );
   });
 

@@ -28,6 +28,7 @@ import {
 } from '@cyanheads/mcp-ts-core/utils';
 import {
   API_BASE_URL,
+  artistCreditPattern,
   artistMatchText,
   artworkWebUrl,
   buildImage,
@@ -97,18 +98,18 @@ const ATTEMPT_TIMEOUT_MS = 10_000;
 /**
  * The longest a load of the records an artwork links to waits for a request slot. Below the
  * deadline a main request waits out, so a full queue drops these loads first; above the pacer's
- * 10-second cooldown, so one rate limit alone leaves a record at least its first two kinds.
+ * base cooldown, so a linked request can wait through one 10-second pause.
  */
 const LINKED_LOAD_MAX_WAIT_MS = 12_000;
 /**
- * The longest the alternate images' widths wait for a request slot. Below the pacer's 10-second
- * cooldown, so a rate limit drops them at once rather than holding a place in the queue ahead of a
- * linked load's retry, which would cost that load the margin `LINKED_LOAD_MAX_WAIT_MS` keeps; an
- * alternate whose width did not load keeps its 843 px url.
+ * A full 10-second cooldown sheds queued widths before linked records. Widths already in
+ * flight can still arrive; an alternate whose width did not load keeps its 843 px url.
  */
 const IMAGE_WIDTHS_MAX_WAIT_MS = 9_000;
 /** The longest query string, without the `?`, the API's edge firewall lets a GET carry. */
 const MAX_GET_QUERY_BYTES = 2048;
+/** The first body size the museum refuses, measured in UTF-8 bytes. */
+const POST_BODY_LIMIT = 8192;
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -476,9 +477,25 @@ export class AicService {
     const mustNot = [...(fieldSort?.mustNot ?? [])];
     if (params.provenance === 'unrecorded') mustNot.push(HAS_PROVENANCE);
     if (params.acquisition_year === 'unrecorded') mustNot.push(HAS_FISCAL_YEAR);
-    const body = {
+    const conditions = {
       ...(fieldSort ? {} : rankingParam(params.query)),
       ...boolQuery(must, artworkFilters(params), mustNot),
+    };
+    /**
+     * If the conditions alone overflow, even moving all projection and paging
+     * options to the URL cannot fit the extra artist clause. An empty set before
+     * applying the name proves that the intersection is empty. A positive count
+     * proves nothing, so only the full search can answer in that case.
+     */
+    if (params.artist && Buffer.byteLength(searchJson(conditions)) >= POST_BODY_LIMIT) {
+      const broader = await this.searchArtworks(
+        { ...params, artist: undefined, page: 1, limit: 0 },
+        ctx,
+      );
+      if (broader.total === 0) return broader;
+    }
+    const body = {
+      ...conditions,
       ...(fieldSort ? { sort: fieldSort.sort } : {}),
       ...pageWindow(params.page, params.limit).request,
       fields: ARTWORK_SEARCH_FIELDS,
@@ -801,8 +818,8 @@ export class AicService {
   /**
    * `GET <path>?params=<minified JSON>`, the API's documented production query
    * form. The edge firewall refuses a GET whose query string passes 2,048 bytes,
-   * so a longer search posts the same JSON as the request body, which the API
-   * answers the same way. Every string value is composed to NFC: the index
+   * so a longer search uses POST with the same parameters. Every string
+   * value is composed to NFC: the index
    * stores text precomposed and its analysis composes nothing, so decomposed
    * text matches nothing, and text already in NFC is sent unchanged.
    */
@@ -814,13 +831,26 @@ export class AicService {
     ctx: Context,
     limits: Partial<TimeLimits> = {},
   ): Promise<T> {
-    const json = JSON.stringify(body, (_key, value: unknown) =>
-      typeof value === 'string' ? value.normalize('NFC') : value,
-    );
-    return this.#request(path, { params: json }, schema, ttlMs, ctx, {
-      ...limits,
-      postBody: json,
-    });
+    const json = searchJson(body);
+    const params = { params: json };
+    if (queryBytes(params) <= MAX_GET_QUERY_BYTES) {
+      return this.#request(path, params, schema, ttlMs, ctx, limits);
+    }
+    const post = { url: `${API_BASE_URL}${path}`, body: json };
+    /**
+     * The API merges top-level URL parameters with the JSON body. Keep the query
+     * intact and move the projection, page and facets together when a wide
+     * artwork search fills the body. The full GET URL still keys the cache.
+     */
+    if (path === '/artworks/search' && Buffer.byteLength(json) >= POST_BODY_LIMIT) {
+      const { query, q, ...options } = body;
+      const search = new URLSearchParams({ params: searchJson(options) }).toString();
+      if (search.length <= MAX_GET_QUERY_BYTES) {
+        post.url += `?${search}`;
+        post.body = searchJson({ query, q });
+      }
+    }
+    return this.#request(path, params, schema, ttlMs, ctx, { ...limits, post });
   }
 
   /**
@@ -905,7 +935,7 @@ export class AicService {
 
   /**
    * `GET <path>?<params>`, cached under that URL whichever way it is sent. A
-   * search passes `postBody`, sent as `POST <path>` instead when the GET query
+   * search passes `post`, the URL and JSON to send when the GET query
    * string would be too long; a later chunk of an ids listing passes
    * `deadlineMs`, what remains of the deadline its first chunk started; a load of
    * linked records passes `maxWaitMs`. Each attempt's body is parsed with
@@ -926,8 +956,8 @@ export class AicService {
     {
       deadlineMs = this.#retry.deadlineMs,
       maxWaitMs = deadlineMs,
-      postBody,
-    }: Partial<TimeLimits> & { postBody?: string } = {},
+      post,
+    }: Partial<TimeLimits> & { post?: { url: string; body: string } } = {},
   ): Promise<T> {
     const url = new URL(`${API_BASE_URL}${path}`);
     for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
@@ -957,13 +987,13 @@ export class AicService {
     // Read before the retry loop arms its clock, so it never falls after the request's real deadline.
     const deadlineAt = Date.now() + deadlineMs;
     const fetching =
-      postBody === undefined || queryBytes(params) <= MAX_GET_QUERY_BYTES
+      post === undefined
         ? this.#fetchResilient(href, { headers }, path, schema, limits, controller.signal, ctx)
         : this.#fetchResilient(
-            `${API_BASE_URL}${path}`,
+            post.url,
             {
               method: 'POST',
-              body: postBody,
+              body: post.body,
               headers: { ...headers, 'Content-Type': 'application/json' },
             },
             path,
@@ -1150,6 +1180,13 @@ export class AicService {
 
 // --- Request helpers -----------------------------------------------------------
 
+/** The index stores composed text and does not compose search input. */
+function searchJson(body: Record<string, unknown>): string {
+  return JSON.stringify(body, (_key, value: unknown) =>
+    typeof value === 'string' ? value.normalize('NFC') : value,
+  );
+}
+
 /** Bytes of the GET query string `params` encode to, without the `?` (percent-encoded, so ASCII). */
 function queryBytes(params: Record<string, string>): number {
   return new URLSearchParams(params).toString().length;
@@ -1177,11 +1214,20 @@ function idChunks(ids: readonly number[], fields: string): [number[], ...number[
   return chunks;
 }
 
+/** One artwork listing plus sounds, sections, texts and alternate image widths. */
+const BURST_STARTS = 5;
+
 function buildPacer(requestsPerMinute: number): Pacer {
+  const limits = [{ requests: requestsPerMinute, perMs: MINUTE_MS }];
+  if (requestsPerMinute > BURST_STARTS) {
+    limits.push({
+      requests: BURST_STARTS,
+      perMs: Math.ceil((MINUTE_MS * BURST_STARTS) / requestsPerMinute),
+    });
+  }
   return createPacer({
     name: 'aic',
-    minStartGapMs: Math.ceil(MINUTE_MS / requestsPerMinute),
-    limits: [{ requests: requestsPerMinute, perMs: MINUTE_MS }],
+    limits,
     cooldown: { baseMs: 10_000, maxMs: 60_000 },
   });
 }
@@ -1340,7 +1386,7 @@ function rankingParam(query: string | undefined): { q?: string } {
 /**
  * The `simple_query_string` must clause. Over every field (no `fields`) it
  * sends the query without its stop words and lone punctuation or symbol words,
- * a word beside a parenthesis included (`withoutStopWords`), which the keyword
+ * including words beside parentheses or an AND operator (`withoutStopWords`), which the keyword
  * fields would hold as required terms no record carries; named text fields
  * drop both on their own, so a query with `fields` goes as typed.
  */
@@ -1420,11 +1466,14 @@ const HAS_SOUND = { exists: { field: 'sound_ids' } };
 function artworkFilters(params: ArtworkSearchParams): unknown[] {
   const filter: unknown[] = [];
   if (params.artist) {
-    // artist_titles requires a leading or inner stop word and ignores a trailing one, so the clause
-    // keeps the ones a credit holds (`Will Wilson`, the initial `A.`) and drops the rest (`the Monet`).
-    filter.push({
+    const match = {
       match: { artist_titles: { query: artistMatchText(params.artist), operator: 'and' } },
-    });
+    };
+    const value = artistCreditPattern(params.artist);
+    if (value) {
+      const credit = { regexp: { 'artist_titles.keyword': { value, case_insensitive: true } } };
+      filter.push({ bool: { should: [match, credit] } });
+    } else filter.push(match);
   }
   if (params.artist_id !== undefined) filter.push({ term: { artist_ids: params.artist_id } });
   for (const name of VOCABULARY_FILTERS) {

@@ -62,10 +62,10 @@ const MATCH_ALL_NOTICE = 'query * matched every artwork; only the other filters 
 
 const SearchInput = z.object({
   query: blankAsUnset(z.string().trim().max(200).optional()).describe(
-    'Text matched against titles, artists, descriptions, provenance, and other catalog fields; every word must match, except common English words such as the and of and punctuation standing alone such as &, which are ignored. Supports "exact phrase", -exclude, and a | b. Needs a word or number; * alone matches every artwork.',
+    'Text matched against titles, artists, descriptions, provenance, and other catalog fields; all terms must match by default. With other terms, ignores common words such as the and of (even after +) and punctuation standing alone such as & outside quotes. Supports "exact phrase", -exclude, and a | b. Needs a word or number; * alone matches every artwork.',
   ),
   artist: blankAsUnset(z.string().trim().max(120).optional()).describe(
-    'Artist or culture name matched against every credited artist. All words must match except punctuation standing alone, a leading The, A, or An, and common English stop words such as of and the after the first word; any other first word (Will Wilson) and the initial A or A. (William A. Davis) stay in the match.',
+    'Artist or culture name matched against all credits. All words must match except standalone punctuation, a leading The, A or An, and later stop words such as of and the. Other first words (Will Wilson), an inner "and" and the initial A or A. (William A. Davis) stay in the match. For a whole credit, "and" also matches & and bare "a" matches à.',
   ),
   artist_id: numberInput(z.number().int().positive().optional()).describe(
     'Agent id from artic_search_artists or an artist facet row; matches preferred and other credits.',

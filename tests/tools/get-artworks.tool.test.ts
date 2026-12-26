@@ -547,7 +547,7 @@ describe('artic_get_artworks results', () => {
       ]);
       expect(fieldOf<{ url: string }>(out.artworks[0], 'image').url).toBe(at(IMAGE_ID, 557));
       const notice =
-        'The alternate image widths could not be loaded for artwork 4, 28560; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.';
+        'The alternate image widths could not be loaded for artworks 4, 28560; the url of each of their alternate images requests 843 px, which the museum refuses for a source narrower than that. Call artic_get_artworks again to retry.';
       expect(out.notice).toBe(notice);
       expect(
         result.content.some((block) => block.type === 'text' && block.text.includes(notice)),
