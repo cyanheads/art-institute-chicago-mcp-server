@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.4.3](changelog/0.4.x/0.4.3.md) — 2026-12-25
+
+Artwork searches distinguish Pond and Pond from Clayton Pond while still finding Currier & Ives by typing Currier and Ives.
+
 ## [0.4.2](changelog/0.4.x/0.4.2.md) — 2026-12-16
 
 Image URLs request the source width when a source is narrower than 843 px, so they serve instead of returning 403; titles with a word beside a parenthesis and artist names such as Will Wilson search correctly; concurrent identical requests share one upstream fetch.
