@@ -8,6 +8,7 @@
  * @module tests/tools/search-audio-guide.tool.test
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -95,6 +96,26 @@ const listen = (input: Record<string, unknown> = { query: 'water lilies' }) =>
 // --- Query and request ----------------------------------------------------------------------
 
 describe('artic_search_audio_guide request', () => {
+  it('explains tour suffixes without rewriting parenthetical titles', async () => {
+    const titles = ['Nighthawks (The Essentials Tour)', 'Stacks of Wheat (End of Day, Autumn)'];
+    serve(envelopeOf(titles.map((title, index) => mobileSoundRecord(index + 1, { title }))));
+    const result = await listen();
+    expect(structuredOf<AudioRun>(result).stops.map((stop) => stop.title)).toEqual(titles);
+    for (const title of titles) expect(markdownText(textOf(result))).toContain(title);
+    expect(searchAudioGuide.description).toMatch(/omit.*tour name/i);
+    expect(z.toJSONSchema(searchAudioGuide.output)).toMatchObject({
+      properties: {
+        stops: {
+          items: {
+            properties: {
+              title: { description: expect.stringMatching(/tour name.*artwork/i) },
+            },
+          },
+        },
+      },
+    });
+  });
+
   it('sends the text search to the mobile-sounds route with paging and the field allowlist', async () => {
     const fetchFake = emptyResults();
     await listen({ query: 'water lilies' });

@@ -30,7 +30,7 @@ const MATCH_ALL_NOTICE = 'query * matched every audio-guide stop; no text condit
 export const searchAudioGuide = tool('artic_search_audio_guide', {
   title: 'Search audio guide',
   description:
-    "Search the Art Institute of Chicago's mobile audio-guide stops by text, matching stop titles and transcripts. Returns each stop's title, MP3 URL, and transcript text. Stops carry no artwork id, so match a stop to a work by its title; for a known artwork, artic_get_artworks related_media lists the recordings linked to it. Some stops are in Spanish, and titles are sometimes internal file names. This content is for noncommercial educational and personal use only: keep the copyright notice and cite the Art Institute of Chicago.",
+    "Search the Art Institute of Chicago's mobile audio-guide stops by text, matching stop titles and transcripts. Returns each stop's title, MP3 URL, and transcript text. Stops carry no artwork id, so match a stop to a work by its title. Omit a trailing tour name such as (The Essentials Tour) when searching artworks, keeping parentheses that belong to the work. For a known artwork, artic_get_artworks related_media lists the recordings linked to it. Some stops are in Spanish, and titles are sometimes internal file names. This content is for noncommercial educational and personal use only: keep the copyright notice and cite the Art Institute of Chicago.",
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: z
@@ -61,7 +61,7 @@ export const searchAudioGuide = tool('artic_search_audio_guide', {
             title: z
               .string()
               .describe(
-                'Stop title; sometimes an internal file name, and empty when the museum lists none.',
+                'Stop title, sometimes a file name or empty. Omit a parenthesized tour name when searching artworks.',
               ),
             audio_url: z
               .string()
