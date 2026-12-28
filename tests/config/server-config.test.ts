@@ -53,21 +53,29 @@ describe('getServerConfig', () => {
     expect(() => getServerConfig()).toThrow(/AIC_CLAMP_LIMITS/);
   });
 
-  it.each(['true', 'false'])(
-    'advertises and enforces the served caps only in strict mode (clamp=%s)',
-    async (mode) => {
+  describe.each(['true', 'false'])('limit policy (clamp=%s)', (mode) => {
+    let definitions: typeof import('@/mcp-server/tools/definitions/index.js').allToolDefinitions;
+
+    beforeEach(async () => {
       vi.stubEnv('AIC_CLAMP_LIMITS', mode);
       vi.resetModules();
-      const { allToolDefinitions } = await import('@/mcp-server/tools/definitions/index.js');
+      ({ allToolDefinitions: definitions } = await import(
+        '@/mcp-server/tools/definitions/index.js'
+      ));
+    });
+
+    it('advertises and enforces the served caps only in strict mode', () => {
       const cases = [
         ['artic_search_artworks', {}, 0, 10, 100],
         ['artic_search_artists', { query: 'a' }, 1, 10, 100],
         ['artic_search_exhibitions', {}, 1, 10, 100],
         ['artic_search_audio_guide', { query: 'a' }, 1, 2, 100],
+        ['artic_search_catalogues', { query: 'a' }, 1, 10, 100],
+        ['artic_find_events', {}, 0, 10, 100],
         ['artic_lookup_vocabulary', { vocabulary: 'style' }, 1, 25, 10000],
       ] as const;
       for (const [name, args, minimum, defaultLimit, cap] of cases) {
-        const tool = allToolDefinitions.find((item) => item.name === name);
+        const tool = definitions.find((item) => item.name === name);
         if (!tool) throw new Error(`Missing tool ${name}`);
         const schema = z.toJSONSchema(tool.input, { io: 'input' });
         expect(schema.properties?.limit).toStrictEqual({
@@ -83,8 +91,8 @@ describe('getServerConfig', () => {
           mode === 'true',
         );
       }
-    },
-  );
+    });
+  });
 
   it('trims the contact', async () => {
     vi.stubEnv('AIC_CONTACT', '  ops@example.test  ');

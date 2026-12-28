@@ -6,11 +6,14 @@ import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it } from 'vitest';
+import { findEvents } from '@/mcp-server/tools/definitions/find-events.tool.js';
 import { getArtworks } from '@/mcp-server/tools/definitions/get-artworks.tool.js';
 import { lookupVocabulary } from '@/mcp-server/tools/definitions/lookup-vocabulary.tool.js';
+import { readCatalogueSection } from '@/mcp-server/tools/definitions/read-catalogue-section.tool.js';
 import { searchArtists } from '@/mcp-server/tools/definitions/search-artists.tool.js';
 import { searchArtworks } from '@/mcp-server/tools/definitions/search-artworks.tool.js';
 import { searchAudioGuide } from '@/mcp-server/tools/definitions/search-audio-guide.tool.js';
+import { searchCatalogues } from '@/mcp-server/tools/definitions/search-catalogues.tool.js';
 import { searchExhibitions } from '@/mcp-server/tools/definitions/search-exhibitions.tool.js';
 import { disposeAicService } from '@/services/aic/aic-service.js';
 import {
@@ -53,6 +56,7 @@ type Output = {
   artworks?: { id: number }[];
   artists?: { id: number }[];
   exhibitions?: { id: number }[];
+  sections?: { id: number }[];
   stops?: { id: number; transcript?: string }[];
 };
 type Tool = Parameters<typeof runToolContract>[0];
@@ -99,12 +103,15 @@ describe('limits characterization', () => {
   });
 });
 
+const sectionRow = (id: number) => ({ id, title: 'Entry', publication_title: 'Catalogue' });
+
 describe('following next_page to the end of the window', () => {
   const PAGED = [
     ['artic_search_artworks', searchArtworks, 'artworks', artworkRecord, {}],
     ['artic_search_artists', searchArtists, 'artists', agentRecord, { query: 'a' }],
     ['artic_search_exhibitions', searchExhibitions, 'exhibitions', exhibitionRecord, {}],
     ['artic_search_audio_guide', searchAudioGuide, 'stops', mobileSoundRecord, { query: 'a' }],
+    ['artic_search_catalogues', searchCatalogues, 'sections', sectionRow, { query: 'a' }],
   ] as const;
 
   /** The one request that starts inside the window and would end past it, per limit. */
@@ -330,6 +337,9 @@ describe('bounded oversized reads', () => {
     [searchArtists, { query: 'a' }],
     [searchExhibitions, {}],
     [searchAudioGuide, { query: 'a' }],
+    [searchCatalogues, { query: 'a' }],
+    [readCatalogueSection, { id: 1 }],
+    [findEvents, {}],
     [lookupVocabulary, { vocabulary: 'material' }],
   ])('rejects invalid requested limits before upstream work for %s', async (tool, input) => {
     const fetch = serveEmpty();
@@ -343,6 +353,7 @@ describe('bounded oversized reads', () => {
     [searchArtists, 100, 'artists', agentRecord, { query: 'a' }],
     [searchExhibitions, 100, 'exhibitions', exhibitionRecord, {}],
     [searchAudioGuide, 100, 'stops', mobileSoundRecord, { query: 'a' }],
+    [searchCatalogues, 100, 'sections', sectionRow, { query: 'a' }],
   ] as const)(
     'keeps adjacent, final, and past-end pages exact for %s',
     async (tool, cap, key, row, input) => {
@@ -385,6 +396,7 @@ describe('bounded oversized reads', () => {
     [searchArtists, 100, { query: 'a' }],
     [searchExhibitions, 100, {}],
     [searchAudioGuide, 100, { query: 'a' }],
+    [searchCatalogues, 100, { query: 'a' }],
   ])(
     'uses the applied size for last reachable pages and rejects beyond the window for %s',
     async (tool, cap, input) => {
@@ -484,6 +496,7 @@ describe('bounded oversized reads', () => {
     [searchArtists, 100, { query: 'a' }],
     [searchExhibitions, 100, {}],
     [searchAudioGuide, 100, { query: 'a' }],
+    [searchCatalogues, 100, { query: 'a' }],
   ])('clamps %s for exact second-page requests and discloses the cap', async (tool, cap, input) => {
     const fetch = serveEmpty();
     const result = await run(tool, { ...input, limit: 5000, page: 2 });
@@ -627,7 +640,7 @@ interface ScalarInput {
   value: number | boolean | undefined;
 }
 
-/** Every input the six tools advertise as a number or boolean, beside the arguments its tool requires. */
+/** Every numeric or boolean input, beside the arguments its tool requires. */
 const SCALAR_INPUTS = [
   { tool: searchArtworks, required: {} },
   { tool: getArtworks, required: { ids: [1] } },
@@ -635,6 +648,9 @@ const SCALAR_INPUTS = [
   { tool: searchExhibitions, required: {} },
   { tool: searchAudioGuide, required: { query: 'a' } },
   { tool: lookupVocabulary, required: { vocabulary: 'material' } },
+  { tool: searchCatalogues, required: { query: 'a' } },
+  { tool: readCatalogueSection, required: { id: 1 } },
+  { tool: findEvents, required: {} },
 ].flatMap(({ tool, required }) =>
   Object.entries(inputProperties(tool)).flatMap(([field, { type, maximum }]): ScalarInput[] => {
     const row = { name: `${tool.name}.${field}`, tool, required, field };
@@ -675,10 +691,19 @@ describe('number and boolean inputs', () => {
       'artic_lookup_vocabulary.public_domain_only',
       'artic_lookup_vocabulary.limit',
       'artic_lookup_vocabulary.offset',
+      'artic_search_catalogues.artwork_id',
+      'artic_search_catalogues.publication_id',
+      'artic_search_catalogues.page',
+      'artic_search_catalogues.limit',
+      'artic_read_catalogue_section.id',
+      'artic_read_catalogue_section.offset',
+      'artic_read_catalogue_section.limit',
+      'artic_find_events.page',
+      'artic_find_events.limit',
     ]);
   });
 
-  it('advertises the inner schema, default included, and none as required', () => {
+  it('advertises scalar defaults and requires only the section reader id', () => {
     const described = { description: expect.any(String) };
     const artworks = inputProperties(searchArtworks);
     expect(artworks.artist_id).toStrictEqual({
@@ -710,7 +735,8 @@ describe('number and boolean inputs', () => {
       default: true,
     });
     for (const { tool, field } of SCALAR_INPUTS) {
-      expect(z.toJSONSchema(tool.input, { io: 'input' }).required ?? []).not.toContain(field);
+      const required = z.toJSONSchema(tool.input, { io: 'input' }).required ?? [];
+      expect(required.includes(field)).toBe(tool === readCatalogueSection && field === 'id');
     }
   });
 
@@ -750,6 +776,11 @@ describe('number and boolean inputs', () => {
 
   // A form client sends "" for a field its user left empty.
   it.each(SCALAR_INPUTS)('reads a blank $name as leaving it out', ({ tool, required, field }) => {
+    if (tool === readCatalogueSection && field === 'id') {
+      expect(tool.input.safeParse({}).success).toBe(false);
+      expect(tool.input.safeParse({ id: '' }).success).toBe(false);
+      return;
+    }
     const omitted = tool.input.parse(required) as Record<string, unknown>;
     const blank = tool.input.parse({ ...required, [field]: '' });
     // Parsing keeps the key of a field that was sent, holding undefined when nothing defaults it.
