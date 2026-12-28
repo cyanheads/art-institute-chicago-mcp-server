@@ -802,7 +802,7 @@ describe('loadArtworkRecords', () => {
       expect(result.artworks[0]?.related_media?.map((m) => m.type)).toEqual(['sound', 'text']);
       expect(result.artworks[0]?.publication_sections).toHaveLength(1);
       expect(result.publication_citation).toBe(
-        "Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — cite the section's web_url.",
+        'Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — credit the author and the museum, and cite the section title, publication title and original web_url.',
       );
     });
 
@@ -867,7 +867,7 @@ describe('loadArtworkRecords', () => {
         expect(result.publication_license_text).toBe(SECTION_LICENSE);
         expect(result.publication_citation).toBe(PUBLICATION_CITATION);
         expect(PUBLICATION_CITATION).toBe(
-          "Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — cite the section's web_url.",
+          'Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — credit the author and the museum, and cite the section title, publication title and original web_url.',
         );
       });
 

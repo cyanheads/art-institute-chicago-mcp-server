@@ -12,6 +12,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 import {
   blankAsUnset,
   booleanInput,
+  calendarDate,
   classifyQuery,
   inlineSafe,
   numberInput,
@@ -144,10 +145,10 @@ export const searchExhibitions = tool('artic_search_exhibitions', {
     when: blankAsUnset(z.enum(WHEN).default('any')).describe(
       'current: open today; upcoming: opens after today; past: closed before today; any: no date condition. A show with no recorded closing date is past when marked Closed, else current from its opening.',
     ),
-    date_from: blankAsUnset(z.iso.date().optional()).describe(
+    date_from: calendarDate.describe(
       'Earliest date, YYYY-MM-DD; an exhibition matches when its run overlaps date_from to date_to. A show with no recorded closing date ran on its opening date alone when marked Closed, else runs on from its opening; one with only a closing date ran on that date alone; one with no dates matches no window.',
     ),
-    date_to: blankAsUnset(z.iso.date().optional()).describe(
+    date_to: calendarDate.describe(
       'Latest date, YYYY-MM-DD; an exhibition matches when its run overlaps date_from to date_to. Missing dates are read as described for date_from.',
     ),
     sort: blankAsUnset(z.enum(SORTS).optional()).describe(

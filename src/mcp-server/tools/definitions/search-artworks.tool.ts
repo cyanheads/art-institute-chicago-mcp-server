@@ -13,6 +13,7 @@ import {
   booleanInput,
   classifyQuery,
   galleryInput,
+  hasInnerArtistAnd,
   inlineSafe,
   listInput,
   numberInput,
@@ -34,6 +35,10 @@ import { clampNotice, limitInput } from '../result-limit.js';
 
 /** Every vocabulary filter, in field table order, then artist; each value facet passes back as its filter. */
 const FACETS = [...VOCABULARY_FILTERS, 'artist'] as const;
+
+const LEVELS = ['Web Basic', 'Web Cataloged', 'Web Everything'] as const;
+const HISTORY_FIELDS = ['provenance_text', 'exhibition_text'] as const;
+const historyText = blankAsUnset(z.string().trim().max(200).optional());
 
 const SCOPE_FLAGS = ['public_domain_only', 'on_view_only', 'has_image', 'has_sound'] as const;
 
@@ -65,13 +70,13 @@ const SearchInput = z.object({
     'Text matched against titles, artists, descriptions, provenance, and other catalog fields; all terms must match by default. With other terms, ignores common words such as the and of (even after +) and punctuation standing alone such as & outside quotes. Supports "exact phrase", -exclude, and a | b. Needs a word or number; * alone matches every artwork.',
   ),
   artist: blankAsUnset(z.string().trim().max(120).optional()).describe(
-    'Artist or culture name matched against all credits. All words must match except standalone punctuation, a leading The, A or An, and later stop words such as of and the. Other first words (Will Wilson), an inner "and" and the initial A or A. (William A. Davis) stay in the match. For a whole credit, "and" also matches & and bare "a" matches à.',
+    'Artist or culture name matched against all credits. Include a letter, number or symbol such as ★. All words must match except standalone punctuation, a leading The, A or An, and later stop words such as of and the. Other first words (Will Wilson), an inner "and" and the initial A or A. (William A. Davis) stay in the match. Within one credit, "and" also matches & between whole words. Bare "a" matches à only for a whole credit.',
   ),
   artist_id: numberInput(z.number().int().positive().optional()).describe(
     'Agent id from artic_search_artists or an artist facet row; matches preferred and other credits.',
   ),
   department: vocabularyInput(120).describe(
-    'Department title exactly as artic_lookup_vocabulary lists it (case ignored), such as Prints and Drawings.',
+    'Department title as artic_lookup_vocabulary lists it (case ignored), such as Prints and Drawings.',
   ),
   artwork_type: vocabularyInput(120).describe(
     'Artwork type title as artic_lookup_vocabulary lists it (case ignored), such as Painting or Print.',
@@ -116,7 +121,22 @@ const SearchInput = z.object({
     'Filter by whether the museum records an acquisition fiscal year. Use recorded for works with a year or unrecorded for works without one. Omit acquired_from and acquired_to with unrecorded.',
   ),
   provenance: blankAsUnset(z.enum(['recorded', 'unrecorded']).optional()).describe(
-    'recorded keeps only works whose record carries provenance text; unrecorded keeps only works whose record carries none. The filter reads whether text is present, which says nothing about whether the provenance is complete. With acquired_from or acquired_to, works with no recorded acquisition year are still left out.',
+    'recorded keeps only works whose record carries provenance text and unrecorded only those without it. Presence does not establish completeness. Web Basic records lack provenance, exhibition history, publication history and inscriptions. With acquired_from or acquired_to, works with no recorded acquisition year are still left out.',
+  ),
+  provenance_text: historyText.describe(
+    'Match only recorded provenance text, such as "Potter Palmer". Supports phrases, -exclude and OR (|), with all words required by default. Omit provenance or use recorded.',
+  ),
+  exhibition_text: historyText.describe(
+    'Match only recorded exhibition history, such as "Amon Carter". Supports phrases, -exclude and OR (|), with all words required by default.',
+  ),
+  publishing_level: blankAsUnset(
+    listInput(
+      z.array(z.enum(LEVELS)).min(1).max(LEVELS.length).optional(),
+      LEVELS.length,
+      (value) => LEVELS.find((level) => level.toLowerCase() === value.toLowerCase()) ?? value,
+    ),
+  ).describe(
+    'Match any selected museum publishing level. Pass a single value, array or comma list. Choose Web Cataloged and Web Everything to exclude basic and unclassified records.',
   ),
   public_domain_only: booleanInput(z.boolean().default(false)).describe(
     'Only public-domain works, whose images are CC0.',
@@ -162,11 +182,15 @@ function zeroHitFragments(input: SearchInputValues, textSearched: boolean): stri
   const vocabularies = VOCABULARY_FILTERS.filter((name) => input[name] !== undefined);
   if (vocabularies.length > 0) {
     fragments.push(
-      `Check filter values with artic_lookup_vocabulary (vocabulary ${vocabularies.map((name) => `"${name}"`).join(', ')}) — values match exactly, ignoring case.`,
+      `Check filter values with artic_lookup_vocabulary (vocabulary ${vocabularies.map((name) => `"${name}"`).join(', ')}). Use whole values. Case, apostrophe and dash variants, and repeated spaces are ignored.`,
     );
   }
   if (input.artist) {
-    fragments.push('Resolve the name with artic_search_artists and pass artist_id instead.');
+    fragments.push(
+      hasInnerArtistAnd(input.artist)
+        ? 'Partners may have separate credits. Try one partner alone, such as artist "Ray Eames".'
+        : 'Resolve the name with artic_search_artists and pass artist_id instead.',
+    );
   }
   if (input.artist_id !== undefined) {
     fragments.push(
@@ -187,7 +211,11 @@ function zeroHitFragments(input: SearchInputValues, textSearched: boolean): stri
       'Widen year_from/year_to; a work matches when its date span overlaps the range.',
     );
   }
-  if (input.provenance) {
+  if (input.publishing_level) fragments.push('Drop publishing_level to include all record levels.');
+  for (const field of HISTORY_FIELDS) {
+    if (input[field]) fragments.push(`Try a different search in ${field} or omit that filter.`);
+  }
+  if (input.provenance && !input.provenance_text) {
     fragments.push(
       `Drop provenance "${input.provenance}" to include works whose record carries ${input.provenance === 'recorded' ? 'no ' : ''}provenance text.`,
     );
@@ -198,7 +226,7 @@ function zeroHitFragments(input: SearchInputValues, textSearched: boolean): stri
 export const searchArtworks = tool('artic_search_artworks', {
   title: 'Search artworks',
   description:
-    'Search the Art Institute of Chicago collection by text and structured filters, ranked by relevance or sorted by date or acquisition year. Text matches all words across titles, artists, descriptions, provenance, and other catalog fields; common English words such as the and of, and punctuation standing alone, are ignored. Filters combine with AND. Results reach the first 1,000 matches; narrow with filters for more. Set limit to 0 with facets to get only counts. Use artic_lookup_vocabulary for filter values and artic_get_artworks for full records.',
+    'Search the Art Institute of Chicago collection by text and structured filters, ranked by relevance or sorted by date or acquisition year. Text matches all words across titles, artists, descriptions, provenance, and other catalog fields; common English words such as the and of, and punctuation standing alone, are ignored. Filters combine with AND. Vocabulary filters match whole values, ignoring case, apostrophe and dash variants, and repeated spaces. Results reach the first 1,000 matches; narrow with filters for more. Set limit to 0 with facets to get only counts. Use artic_lookup_vocabulary for filter values and artic_get_artworks for full records.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: SearchInput,
   output: z.object({
@@ -278,6 +306,32 @@ export const searchArtworks = tool('artic_search_artworks', {
         'Put a word or number in query, or omit query to list artworks by the other filters alone.',
     },
     {
+      reason: 'artist_without_terms',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'artist contains no letter, number or symbol such as © or ★. The wildcard * works only in query.',
+      retryable: false,
+      severity: 'notice',
+      recovery: 'Enter an artist or culture name, such as Claude Monet, or omit artist.',
+    },
+    {
+      reason: 'history_without_terms',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'provenance_text or exhibition_text has no searchable term, including a lone *.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Supply words in provenance_text or exhibition_text, or omit the filter. Use provenance "recorded" to find any provenance text.',
+    },
+    {
+      reason: 'conflicting_provenance',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'provenance_text requires recorded text but provenance is unrecorded.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Omit provenance_text to find records without text, or omit provenance to search the text.',
+    },
+    {
       reason: 'page_beyond_window',
       code: JsonRpcErrorCode.ValidationError,
       when: 'The page starts past match 1,000, the last reachable one: (page - 1) times the applied limit is 1,000 or more.',
@@ -344,6 +398,21 @@ export const searchArtworks = tool('artic_search_artworks', {
       throw ctx.fail(
         'query_without_terms',
         'query holds no word or number to search for; try words such as "water lilies".',
+      );
+    }
+    if (input.artist && classifyQuery(input.artist) !== 'terms') {
+      throw ctx.fail('artist_without_terms', 'artist contains no searchable name.');
+    }
+    for (const field of HISTORY_FIELDS) {
+      const value = input[field];
+      if (value && classifyQuery(value) !== 'terms') {
+        throw ctx.fail('history_without_terms', `${field} needs a searchable term.`);
+      }
+    }
+    if (input.provenance_text && input.provenance === 'unrecorded') {
+      throw ctx.fail(
+        'conflicting_provenance',
+        'Searching provenance_text requires a record with provenance text.',
       );
     }
     const { firstMatch, position } = pageWindow(input.page, input.limit);

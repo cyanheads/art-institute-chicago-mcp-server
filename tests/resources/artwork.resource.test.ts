@@ -13,7 +13,8 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { artworkResource } from '@/mcp-server/resources/definitions/artwork.resource.js';
-import { type AicServiceOptions, disposeAicService } from '@/services/aic/aic-service.js';
+import type { AicServiceOptions } from '@/services/aic/aic-client.js';
+import { disposeAicService } from '@/services/aic/aic-service.js';
 import { DESCRIPTION_ATTRIBUTION, PUBLICATION_CITATION } from '@/services/aic/artwork-records.js';
 import {
   hangingResponder,
@@ -65,7 +66,7 @@ type FetchFake = ReturnType<typeof routedFetch>;
 const ARTWORKS = '/api/v1/artworks';
 
 const DETAIL_FIELDS =
-  'id,title,alt_titles,main_reference_number,fiscal_year,artist_display,artist_id,artist_ids,date_display,date_start,date_end,date_qualifier_title,place_of_origin,medium_display,dimensions,inscriptions,credit_line,copyright_notice,edition,artwork_type_title,department_title,classification_title,style_title,style_titles,subject_titles,material_titles,technique_titles,theme_titles,is_public_domain,is_on_view,gallery_title,on_loan_display,image_id,alt_image_ids,thumbnail,sound_ids,section_ids,text_ids';
+  'id,title,alt_titles,main_reference_number,fiscal_year,artist_display,artist_id,artist_ids,artist_titles,publishing_verification_level,date_display,date_start,date_end,date_qualifier_title,place_of_origin,medium_display,dimensions,inscriptions,credit_line,copyright_notice,edition,artwork_type_title,department_title,classification_title,style_title,style_titles,subject_titles,material_titles,technique_titles,theme_titles,is_public_domain,is_on_view,gallery_title,on_loan_display,image_id,alt_image_ids,thumbnail,sound_ids,section_ids,text_ids';
 
 const RELATED_MEDIA_DEGRADED =
   'The linked sound recordings could not be loaded; the artwork records themselves are complete. Call artic_get_artworks again to retry.';
@@ -178,6 +179,22 @@ describe('artic://artworks/{id} params', () => {
 // --- Valid read --------------------------------------------------------------------------------------
 
 describe('artic://artworks/{id} read', () => {
+  it('includes publishing level and aligned names on the shared detail record', async () => {
+    serve([
+      {
+        id: 18757,
+        artist_ids: [29992, 30329],
+        artist_titles: ['Chimú', 'Lambayeque'],
+        publishing_verification_level: 'Web Everything',
+      },
+    ]);
+    expect((await read('18757')).artwork).toMatchObject({
+      artist_ids: [29992, 30329],
+      artist_names: ['Chimú', 'Lambayeque'],
+      publishing_level: 'Web Everything',
+    });
+  });
+
   it('requests the one id with the default sections', async () => {
     const fetchFake = serve([artworkRecord(7)]);
     await read('7');
@@ -629,8 +646,9 @@ describe('artic://artworks/{id} publication sections and texts', () => {
     const body = await read('7');
     expect(body.artwork.publication_sections).toHaveLength(1);
     expect(body.publication_license_text).toBe('');
+    expect(body.notice).toContain('Publication terms are unknown');
     expect(body.publication_citation).toBe(
-      "Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — cite the section's web_url.",
+      'Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — credit the author and the museum, and cite the section title, publication title and original web_url.',
     );
   });
 

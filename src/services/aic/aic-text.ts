@@ -15,6 +15,12 @@ import type { AltImage, ArtworkImage, ImageRights, RawThumbnail } from './types.
 
 // --- Input preprocessing -----------------------------------------------------
 
+/** Trim before ISO validation without losing the date format in the published schema. */
+export const calendarDate = z.preprocess(
+  (value) => (typeof value === 'string' ? value.trim() || undefined : value),
+  z.iso.date().optional(),
+);
+
 /** A blank (empty or whitespace-only) string from a form client means "unset". */
 export const blankAsUnset = <T extends z.ZodType>(schema: T) =>
   z.preprocess(
@@ -122,6 +128,9 @@ export function numericIdItem(item: string): unknown {
   return /^\d+$/.test(item) ? Number(item) : item;
 }
 
+/** The vocabulary index stores one ordinary space at each word break. */
+const vocabularySpaces = (value: string) => value.replace(/\s+/gu, ' ');
+
 /**
  * Optional vocabulary filter (every vocabulary but gallery): trimmed, blank →
  * unset, composed to NFC (every stored title is precomposed, so a decomposed
@@ -130,7 +139,7 @@ export function numericIdItem(item: string): unknown {
 export function vocabularyInput(maxLength: number) {
   return z.preprocess((value) => {
     if (typeof value !== 'string') return value;
-    const trimmed = value.trim().normalize('NFC');
+    const trimmed = vocabularySpaces(value.trim()).normalize('NFC');
     if (trimmed === '') return;
     return /^(pc|tm)-\d+$/i.test(trimmed) ? trimmed.toUpperCase() : trimmed;
   }, z.string().max(maxLength).optional());
@@ -143,7 +152,7 @@ export function vocabularyInput(maxLength: number) {
 export function galleryInput(maxLength: number) {
   return z.preprocess((value) => {
     if (typeof value !== 'string') return value;
-    const trimmed = value.trim().normalize('NFC');
+    const trimmed = vocabularySpaces(value.trim()).normalize('NFC');
     if (trimmed === '') return;
     return /^\d+[a-z]?$/i.test(trimmed) ? `Gallery ${trimmed}` : trimmed;
   }, z.string().max(maxLength).optional());
@@ -483,6 +492,11 @@ export function htmlToText(html: string, sourceBreaks: 'fold' | 'keep' = 'fold')
 
 // --- Rendering upstream text in format() -------------------------------------
 
+/** Normalize line breaks and strip display controls before rendering or counting text offsets. */
+export function displayText(text: string): string {
+  return text.replace(LINE_BREAKS, '\n').replace(UNSAFE_BLOCK, '');
+}
+
 /**
  * Upstream text for an inline markdown slot in a list item, after a bold label
  * or not: line breaks (CR, CRLF, NEL, LINE SEPARATOR, PARAGRAPH SEPARATOR) read
@@ -495,7 +509,7 @@ export function htmlToText(html: string, sourceBreaks: 'fold' | 'keep' = 'fold')
  * last line of digits opens an ordered list.
  */
 export function inlineSafe(text: string): string {
-  return escapeMarkdownInline(text.replace(LINE_BREAKS, '\n').replace(UNSAFE_BLOCK, ''));
+  return escapeMarkdownInline(displayText(text));
 }
 
 /** One line of text with display controls removed, before Markdown rendering. */
@@ -508,9 +522,7 @@ export function inlineText(text: string): string {
  * bidi, and invisible characters stripped, and each line rendered literally.
  */
 export function quoteBlock(text: string): string {
-  return text
-    .replace(LINE_BREAKS, '\n')
-    .replace(UNSAFE_BLOCK, '')
+  return displayText(text)
     .split('\n')
     .map((line) => (line === '' ? '>' : `> ${escapeMarkdownInline(line)}`))
     .join('\n');
@@ -874,12 +886,17 @@ export function artistMatchText(name: string): string {
   }).join('');
 }
 
+/** An unquoted conjunction between name terms can indicate separately credited partners. */
+export function hasInnerArtistAnd(name: string): boolean {
+  const terms = (name.match(NAME_WORDS) ?? []).filter(isTerm);
+  return terms.slice(1, -1).some((word) => word.toLowerCase() === 'and');
+}
+
 /**
- * Whole-credit alternative for the museum's `Currier & Ives` and `Caron à Lille`.
- * The keyword index folds à to a. Keep the credit's other words (even `Will`
- * in `Perkins & Will, Architects`), with optional commas and a final period
- * (`Skidmore, Owings & Merrill`, `Morris & Co.`). Lucene matches the whole
- * keyword, so no variant can match a longer credit or discard an initial.
+ * Lucene matches the entire keyword. Allow words around a firm name joined by
+ * "and" or "&" within one credit (Adler & Sullivan, Architects). The keyword
+ * index also folds à to a. Keep that alternative on the whole credit because
+ * a bare A can be an initial, even in a name with a conjunction.
  */
 export function artistCreditPattern(name: string): string | undefined {
   if (!/\s(?:and|a)\s/i.test(name)) return;
@@ -891,21 +908,26 @@ export function artistCreditPattern(name: string): string | undefined {
   );
   const words = tokens.slice(firstTerm, lastTerm + 1);
   if (!words.some((word) => !isStopWord(word) && isTerm(word))) return;
-  let alternate = false;
+  let conjunction = false;
+  let bareA = false;
   const parts = words.map((word, index) => {
     const lower = word.toLowerCase();
-    if (index > 0 && index < words.length - 1 && (lower === 'and' || lower === 'a')) {
-      alternate = true;
-      if (lower === 'and') return '(and|\\&)';
+    if (index > 0 && index < words.length - 1) {
+      if (lower === 'and') {
+        conjunction = true;
+        return '(and|\\&)';
+      }
+      if (lower === 'a') bareA = true;
     }
     const literal = word.endsWith(',') ? word.slice(0, -1) : word;
     return Array.from(literal, regexLiteral).join('');
   });
-  if (!alternate) return;
+  if (!conjunction && !bareA) return;
   const first = parts[0];
   const prefix = first && LEADING_ARTICLES.has(first.toLowerCase()) ? `(${parts.shift()} )?` : '';
   const suffix = parts.at(-1)?.endsWith('.') ? '' : '\\.?';
-  return `${prefix}${parts.join(',? ')}${suffix}`;
+  const credit = `${prefix}${parts.join(',? ')}${suffix}`;
+  return bareA ? credit : `(.* )?${credit}([ ,].*)?`;
 }
 
 // --- Vocabulary routing ------------------------------------------------------
@@ -969,14 +991,20 @@ function regexLiteral(char: string): string {
   return /^[\p{L}\p{N}\s]$/u.test(char) ? char : `\\${char}`;
 }
 
+/** Disjoint Lucene classes shared by whole titles and substring lookups. */
+function punctuationClass(char: string): string | undefined {
+  if ("'‘’".includes(char)) return "['‘’]";
+  if ('-‐‑–—'.includes(char)) return '[-‐‑–—]';
+  return undefined;
+}
+
 /**
  * Query clause for one vocabulary filter value. An id (`PC-n`, `TM-n`, an
  * artwork type number) routes to the exact id field. A title matches the
  * keyword field whole, since the index stores every value as written, through
  * `term` with `case_insensitive`, which folds ASCII letters only; a title
- * holding a non-ASCII cased letter goes as a `regexp` instead, that letter as
- * its `[xX]` class and every other character literal. `place_of_origin` always
- * sends `term`: its index folds case and accents itself.
+ * holding an apostrophe, dash or non-ASCII cased letter goes as a regexp with
+ * those characters in classes. The place index already folds all three.
  */
 export function vocabularyFilterClause(filter: Vocabulary, value: string): Record<string, unknown> {
   const idRoute = ID_ROUTES[filter];
@@ -984,13 +1012,20 @@ export function vocabularyFilterClause(filter: Vocabulary, value: string): Recor
     return { term: { [idRoute.field]: idRoute.numeric ? Number(value) : value } };
   }
   const field = VOCABULARY_FIELDS[filter];
-  const chars = [...value];
-  const pairs = chars.map((char) => (char.charCodeAt(0) > 0x7f ? casePairClass(char) : undefined));
-  if (filter === 'place_of_origin' || pairs.every((pair) => pair === undefined)) {
-    return { term: { [field]: { value, case_insensitive: true } } };
+  if (filter !== 'place_of_origin') {
+    let pattern = '';
+    let needsRegexp = false;
+    for (const char of value) {
+      const group =
+        punctuationClass(char) ?? (char.charCodeAt(0) > 0x7f ? casePairClass(char) : undefined);
+      if (group) needsRegexp = true;
+      pattern += group ?? regexLiteral(char);
+    }
+    if (needsRegexp) {
+      return { regexp: { [field]: { value: pattern, case_insensitive: true } } };
+    }
   }
-  const pattern = chars.map((char, index) => pairs[index] ?? regexLiteral(char)).join('');
-  return { regexp: { [field]: { value: pattern, case_insensitive: true } } };
+  return { term: { [field]: { value, case_insensitive: true } } };
 }
 
 /**
@@ -1036,14 +1071,18 @@ const ASCII_LETTER_MARKS = /([A-Za-z])\p{M}+/gu;
  * and accents. Accents on ASCII letters are dropped (`côte` reads as `cote`),
  * and each ASCII letter becomes the class of its cases and accented forms, so
  * `e` also matches `é` or `Ẽ` in that position, never another letter. Any other
- * cased letter becomes its `[xX]` class, digits and whitespace stay literal,
- * and every other character is backslash-escaped.
+ * cased letter becomes its case pair. Apostrophes, dashes and spacing follow
+ * the whole-title rules. Other punctuation stays literal.
  */
 export function containsPattern(text: string): string {
   const folded = text.normalize('NFD').replace(ASCII_LETTER_MARKS, '$1').normalize('NFC');
   let pattern = '';
-  for (const char of folded) {
-    pattern += FOLDED_LETTER_CLASSES.get(char) ?? casePairClass(char) ?? regexLiteral(char);
+  for (const char of vocabularySpaces(folded)) {
+    pattern +=
+      FOLDED_LETTER_CLASSES.get(char) ??
+      punctuationClass(char) ??
+      casePairClass(char) ??
+      regexLiteral(char);
   }
   return `.*${pattern}.*`;
 }

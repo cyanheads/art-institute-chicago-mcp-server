@@ -42,6 +42,12 @@ const ArtworkRecordSchema = z
     artist_ids: z
       .array(z.number())
       .describe('Ids of every credited artist; pass one as artist_id to artic_search_artworks.'),
+    artist_names: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'Credited names in artist_ids order. Omitted when names cannot be paired with every id. The display credit can use another order.',
+      ),
     date_qualifier: z.string().optional().describe('What the date marks, such as Made or Printed.'),
     dimensions: z.string().optional().describe('Dimensions as catalogued.'),
     inscriptions: z
@@ -140,18 +146,24 @@ const ArtworkRecordSchema = z
           .object({
             id: z
               .number()
-              .describe('Section id; no tool takes it. The section itself is the page at web_url.'),
+              .describe(
+                'API section id for artic_read_catalogue_section. It can differ from the number in web_url.',
+              ),
             title: z.string().describe('Section title; empty when the museum lists none.'),
             publication_title: z
               .string()
               .describe('Publication the section is part of; empty when the museum lists none.'),
-            web_url: z.string().describe('Public page of the section.'),
+            web_url: z
+              .string()
+              .describe(
+                'Original catalogue address. During migration it can open a notice linking to republished catalogues.',
+              ),
           })
           .describe('One publication section.'),
       )
       .optional()
       .describe(
-        "Links to the museum's publications on the work, chiefly its online scholarly catalogue entries. Not CC0: publication_license_text governs the sections. Present when related media was requested and at least one linked section loaded, never an empty list.",
+        'Scholarly catalogue entries and other publication sections. Read by id during the catalogue migration. Separate terms apply in publication_license_text. Present when related media was requested and at least one linked section loaded, never an empty list.',
       ),
   })
   .describe('One full artwork record.');
@@ -172,7 +184,12 @@ function recordLines(artwork: ArtworkRecord): string[] {
   const lines = [`## ${titleText(artwork.title)} (id ${artwork.id})`, ...summaryLines(artwork)];
   lines.push(...listLine('Alternate titles', artwork.alt_titles ?? []));
   if (artwork.artist_ids.length > 0) {
-    lines.push(`- **Artist ids:** ${artwork.artist_ids.join(', ')}`);
+    const credits = artwork.artist_ids.map((id, index) => {
+      const name = artwork.artist_names?.[index];
+      // Include the closing parenthesis so a final line of digits cannot open a Markdown list.
+      return name === undefined ? String(id) : inlineSafe(`${id} (${name})`);
+    });
+    lines.push(`- **Artist ids:** ${credits.join(', ')}`);
   }
   if (artwork.date_qualifier)
     lines.push(`- **Date qualifier:** ${inlineSafe(artwork.date_qualifier)}`);
@@ -236,7 +253,7 @@ function recordLines(artwork: ArtworkRecord): string[] {
 
 export const getArtworks = tool('artic_get_artworks', {
   title: 'Get artworks',
-  description: `Fetch full Art Institute of Chicago records for up to ${MAX_ARTWORK_IDS} artworks by id in one call, returning deferred_ids for the rest: description, provenance, exhibition and publication history, dimensions, inscriptions, credit line, categorization, gallery, image URLs with rights status, related multimedia, and links to the museum's online scholarly catalogue entries on the work (noncommercial terms returned with them). The long text sections are opt-in through sections; request the sections and ids your client can take, since every section on ${MAX_ARTWORK_IDS} well-documented works comes to about 1.5 MB. Ids come from artic_search_artworks, artic_search_exhibitions, or artic_search_artists.`,
+  description: `Fetch full Art Institute of Chicago records for up to ${MAX_ARTWORK_IDS} artworks by id in one call, returning deferred_ids for the rest: description, provenance, exhibition and publication history, dimensions, inscriptions, credit line, categorization, gallery, image URLs with rights status, related multimedia, and scholarly catalogue references with their noncommercial terms. Original addresses can lead to a migration notice linking republished catalogues. Pass a section id to artic_read_catalogue_section for the text. The long text sections are opt-in through sections; request the sections and ids your client can take, since every section on ${MAX_ARTWORK_IDS} well-documented works comes to about 1.5 MB. Ids come from artic_search_artworks, artic_search_exhibitions, or artic_search_artists.`,
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     ids: idListInput(z.array(z.number().int().positive()).min(1).max(1000), artworkIdItem).describe(
@@ -284,7 +301,7 @@ export const getArtworks = tool('artic_get_artworks', {
       .string()
       .optional()
       .describe(
-        'License statement from the API for publication_sections, verbatim: noncommercial educational and personal use, with notices retained and the source cited. Present when any record carries publication_sections.',
+        'License statement from the API for publication_sections, verbatim when supplied. Noncommercial educational and personal use requires retaining notices and citing the source. Present with publication_sections. An empty value means the terms are unknown.',
       ),
     publication_citation: z
       .string()

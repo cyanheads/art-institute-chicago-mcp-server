@@ -128,10 +128,52 @@ describe('artic_lookup_vocabulary input', () => {
     }
   });
 
+  it('pages a typography-insensitive lookup from one cached aggregation with original counts', async () => {
+    const buckets = [
+      { key: "world's fairs", doc_count: 481 },
+      { key: "Chicago World's Fairs", doc_count: 452 },
+    ];
+    const fetchFake = installAicService(
+      scriptedFetch(jsonResponder(aggregationEnvelope('v', buckets))),
+    );
+    const input = { vocabulary: 'subject', limit: 1 } as const;
+    const first = await runToolContract(lookupVocabulary, {
+      ...input,
+      contains: 'wórld’s\u00a0 fairs',
+    });
+    const next = await runToolContract(lookupVocabulary, {
+      ...input,
+      contains: "world's fairs",
+      offset: 1,
+    });
+    const end = await runToolContract(lookupVocabulary, {
+      ...input,
+      contains: 'world‘s fairs',
+      offset: 2,
+    });
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+    const include = bucketBody(fetchFake).aggs.v.terms.include;
+    expect(include).toContain("['‘’]");
+    expect(structuredOf<VocabularyRun>(first)).toMatchObject({
+      next_offset: 1,
+      values: [{ value: "world's fairs", artwork_count: 481 }],
+    });
+    expect(textOf(first)).toContain("world's fairs (481 artworks)");
+    expect(structuredOf<VocabularyRun>(next)).toMatchObject({
+      truncated: false,
+      values: [{ value: "Chicago World's Fairs", artwork_count: 452 }],
+    });
+    expect(textOf(next)).toContain("Chicago World's Fairs (452 artworks)");
+    expect(structuredOf<VocabularyRun>(end)).toMatchObject({ values: [], shown: 0 });
+    expect(allTextOf(end)).toContain('past the last value');
+  });
+
   /** `o` has the longest letter class; a short contains stays a GET, a long one posts. */
   it.each([
     ['a short word', 'applique', 'GET'],
     ['the longest letter class', 'o'.repeat(60), 'POST'],
+    ['alternating vowels', 'oe'.repeat(30), 'POST'],
+    ['alternating dashes and accented letters', '–ó'.repeat(30), 'POST'],
     ['realistic text', 'black-and-white photography with gelatin silver and ink wash', 'POST'],
     ['title-case letters', 'ǅ'.repeat(60), 'GET'],
     ['fullwidth letters', 'Ａ'.repeat(60), 'GET'],
@@ -420,7 +462,7 @@ describe('artic_lookup_vocabulary output and enrichment', () => {
       const result = await runToolContract(lookupVocabulary, { vocabulary } as never);
       expect(structuredOf<VocabularyRun>(result).filter_param).toBe(vocabulary);
       expect(textOf(result)).toContain(
-        `Pass a value as \`${vocabulary}\` to artic_search_artworks; case is ignored.`,
+        `Pass a value as \`${vocabulary}\` to artic_search_artworks. Case, apostrophe and dash variants, and repeated spaces are ignored.`,
       );
       expect(textOf(result)).not.toContain('query text');
     },

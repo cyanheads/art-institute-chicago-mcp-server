@@ -9,12 +9,8 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import type { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import type { Mock } from 'vitest';
-import {
-  type AicServiceOptions,
-  disposeAicService,
-  type FetchFn,
-  initAicService,
-} from '@/services/aic/aic-service.js';
+import type { AicServiceOptions, FetchFn } from '@/services/aic/aic-client.js';
+import { disposeAicService, initAicService } from '@/services/aic/aic-service.js';
 import {
   envelopeOfBytes,
   hangingResponder,

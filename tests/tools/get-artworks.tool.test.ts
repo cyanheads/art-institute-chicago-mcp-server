@@ -18,7 +18,8 @@ import {
 } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { getArtworks } from '@/mcp-server/tools/definitions/get-artworks.tool.js';
-import { type AicServiceOptions, disposeAicService } from '@/services/aic/aic-service.js';
+import type { AicServiceOptions } from '@/services/aic/aic-client.js';
+import { disposeAicService } from '@/services/aic/aic-service.js';
 import { DESCRIPTION_ATTRIBUTION, PUBLICATION_CITATION } from '@/services/aic/artwork-records.js';
 import {
   behindFirewall,
@@ -98,7 +99,7 @@ type FetchFake = ReturnType<typeof routedFetch>;
 const ARTWORKS = '/api/v1/artworks';
 
 const DETAIL_FIELDS =
-  'id,title,alt_titles,main_reference_number,fiscal_year,artist_display,artist_id,artist_ids,date_display,date_start,date_end,date_qualifier_title,place_of_origin,medium_display,dimensions,inscriptions,credit_line,copyright_notice,edition,artwork_type_title,department_title,classification_title,style_title,style_titles,subject_titles,material_titles,technique_titles,theme_titles,is_public_domain,is_on_view,gallery_title,on_loan_display,image_id,alt_image_ids,thumbnail,sound_ids,section_ids,text_ids';
+  'id,title,alt_titles,main_reference_number,fiscal_year,artist_display,artist_id,artist_ids,artist_titles,publishing_verification_level,date_display,date_start,date_end,date_qualifier_title,place_of_origin,medium_display,dimensions,inscriptions,credit_line,copyright_notice,edition,artwork_type_title,department_title,classification_title,style_title,style_titles,subject_titles,material_titles,technique_titles,theme_titles,is_public_domain,is_on_view,gallery_title,on_loan_display,image_id,alt_image_ids,thumbnail,sound_ids,section_ids,text_ids';
 
 /** `HOSTILE_INLINE` rendered after the service's HTML-to-text step, which removes the tag and folds the CRLF to a space. */
 const HOSTILE_CONVERTED_RENDERED =
@@ -337,6 +338,50 @@ describe('artic_get_artworks request', () => {
 // --- results ---------------------------------------------------------------------------------------
 
 describe('artic_get_artworks results', () => {
+  it('pairs names by raw position, independent of display order or requested sections', async () => {
+    const fetch = serve([
+      {
+        id: 1,
+        artist_display: 'Designer then producer',
+        artist_ids: [31577, 35850],
+        artist_titles: ['Producer', 'Designer'],
+        publishing_verification_level: 'Web Cataloged',
+      },
+      { id: 2, artist_ids: [null, 7], artist_titles: ['Unknown', 'A [maker]'] },
+      { id: 3, artist_ids: [5], artist_titles: ['One', 'Another'] },
+      { id: 4, artist_ids: [1, 2], artist_titles: ['First', '  '] },
+      { id: 5, artist_ids: [], artist_titles: [] },
+    ]);
+    const result = await get({ ids: [1, 2, 3, 4, 5], sections: [] });
+    const { artworks } = structuredOf<GetRun>(result);
+    expect(artworks[0]).toMatchObject({
+      artist_display: 'Designer then producer',
+      artist_ids: [31577, 35850],
+      artist_names: ['Producer', 'Designer'],
+      publishing_level: 'Web Cataloged',
+    });
+    expect(artworks[1]).toMatchObject({ artist_ids: [7], artist_names: ['A [maker]'] });
+    expect(artworks[1]).not.toHaveProperty('publishing_level');
+    for (const row of artworks.slice(2)) expect(row).not.toHaveProperty('artist_names');
+    const rendered = markdownText(textOf(result));
+    expect(rendered).toContain('31577 (Producer), 35850 (Designer)');
+    expect(rendered).toContain('7 (A [maker])');
+    expect(rendered).toContain('Artist ids: 1, 2');
+    expect(rendered).toContain('Publishing level: Web Cataloged');
+    expect(paths(fetch)).toEqual(['/artworks']);
+  });
+
+  it.each(['\n', '\r\n', '\r', '\u0085', '\u2028', '\u2029'])(
+    'keeps a credit ending in digits after %j inside the artwork list item',
+    async (breakText) => {
+      const name = `Studio${breakText}1`;
+      serve([{ id: 1, artist_ids: [11, 22], artist_titles: ['First', name] }]);
+      const result = await get({ ids: [1] });
+      expect(structuredOf<GetRun>(result).artworks[0]?.artist_names).toEqual(['First', name]);
+      expect(markdownText(textOf(result))).toContain('Artist ids: 11 (First), 22 (Studio\n1)');
+    },
+  );
+
   it('returns the all-missing zero-result page as a result with a pointer to search', async () => {
     const fetchFake = serve([]);
     const out = structuredOf<GetRun>(await get({ ids: [11, 12] }));
@@ -897,7 +942,7 @@ describe('artic_get_artworks 100-id cap', () => {
     const fields = `${DETAIL_FIELDS},description,short_description,provenance_text,exhibition_history,publication_history,catalogue_display`;
     expect(paths(fetchFake)).toEqual(['/artworks']);
     expect(urlOfCall(fetchFake)).toBe(
-      `https://api.artic.edu/api/v1/artworks?ids=${ids.join('%2C')}&fields=${fields.replaceAll(',', '%2C')}`,
+      `https://api.artic.edu/api/v1/artworks?ids=${ids.join('%2C')}&fields=${fields}`,
     );
   });
 
@@ -1084,6 +1129,29 @@ describe('artic_get_artworks related media', () => {
 // --- publication sections and text documents -----------------------------------------------------------------
 
 describe('artic_get_artworks publication sections and text documents', () => {
+  it('directs readers to API ids and explains the original catalogue addresses', () => {
+    expect(getArtworks.description).toContain('artic_read_catalogue_section');
+    expect(z.toJSONSchema(getArtworks.output)).toMatchObject({
+      properties: {
+        artworks: {
+          items: {
+            properties: {
+              publication_sections: {
+                description: expect.stringMatching(/migration/i),
+                items: {
+                  properties: {
+                    id: { description: expect.stringContaining('artic_read_catalogue_section') },
+                    web_url: { description: expect.stringMatching(/notice.*republished/i) },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+  });
+
   const range = (count: number, from = 1) => Array.from({ length: count }, (_, i) => from + i);
 
   /** Installs a service routing each linked kind given; a kind left out fails if it is requested. */
@@ -1306,8 +1374,10 @@ describe('artic_get_artworks publication sections and text documents', () => {
     });
     const result = await get({ ids: [1] });
     expect(structuredOf<GetRun>(result).publication_license_text).toBe('');
+    expect(structuredOf<GetRun>(result).notice).toContain('Publication terms are unknown');
+    expect(inContent(result, 'Publication terms are unknown')).toBe(true);
     expect(textOf(result)).toContain(
-      "\n\n## License for publication sections\n>\n\n**Publication citation:** Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — cite the section's web_url.",
+      '\n\n## License for publication sections\n>\n\n**Publication citation:** Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — credit the author and the museum, and cite the section title, publication title and original web_url.',
     );
   });
 

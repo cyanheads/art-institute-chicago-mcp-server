@@ -40,6 +40,12 @@ const ArtworkImageSchema = z
 export const artworkSummaryShape = {
   id: z.number().describe('Artwork id; pass to artic_get_artworks.'),
   title: z.string().describe('Title as catalogued; empty when the museum lists none.'),
+  publishing_level: z
+    .string()
+    .optional()
+    .describe(
+      'Publishing level as recorded by the museum. Web Basic records lack provenance, exhibition history, publication history and inscriptions.',
+    ),
   main_reference_number: z
     .string()
     .describe('Museum reference (accession) number; empty when the museum lists none.'),
@@ -142,6 +148,8 @@ export function summaryLines(artwork: ArtworkSummary): string[] {
     reference.push(`**Acquisition fiscal year:** ${artwork.acquisition_fiscal_year}`);
   }
   lines.push(`- ${reference.join(' · ')}`);
+  if (artwork.publishing_level)
+    lines.push(`- **Publishing level:** ${inlineSafe(artwork.publishing_level)}`);
 
   if (artwork.medium) lines.push(`- **Medium:** ${inlineSafe(artwork.medium)}`);
   if (artwork.artwork_type) lines.push(`- **Type:** ${inlineSafe(artwork.artwork_type)}`);

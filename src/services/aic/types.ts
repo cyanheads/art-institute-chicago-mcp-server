@@ -106,6 +106,7 @@ export interface RawArtwork {
   artist_display?: string | null;
   artist_id?: number | null;
   artist_ids?: number[] | null;
+  artist_titles?: string[] | null;
   artwork_type_title?: string | null;
   catalogue_display?: string | null;
   classification_title?: string | null;
@@ -135,6 +136,7 @@ export interface RawArtwork {
   place_of_origin?: string | null;
   provenance_text?: string | null;
   publication_history?: string | null;
+  publishing_verification_level?: string | null;
   section_ids?: number[] | null;
   short_description?: string | null;
   sound_ids?: string[] | null;
@@ -256,6 +258,7 @@ export interface ArtworkSummary {
   main_reference_number: string;
   medium?: string;
   place_of_origin?: string;
+  publishing_level?: string;
   title: string;
   web_url: string;
 }
@@ -286,6 +289,7 @@ export interface ArtworkDetail extends ArtworkSummary {
   alt_images?: AltImage[];
   alt_titles?: string[];
   artist_ids: number[];
+  artist_names?: string[];
   catalogue?: string;
   classification?: string;
   copyright_notice?: string;

@@ -499,6 +499,19 @@ describe('artic_search_exhibitions query text', () => {
 // --- Date-range guard -----------------------------------------------------------------------------
 
 describe('artic_search_exhibitions date-range guard', () => {
+  it('trims both calendar dates before comparing or sending them', async () => {
+    const fetch = emptyResults();
+    const bad = await search({ date_from: ' 2027-02-03 ', date_to: ' 2027-01-03 ' });
+    expect(errorOf(bad).data.reason).toBe('invalid_date_range');
+    expect(fetch).not.toHaveBeenCalled();
+    const good = await search({ date_from: ' 2027-01-03 ', date_to: ' 2027-02-03 ' });
+    expect(good.isError).toBeUndefined();
+    const body = JSON.stringify(bodyOf(fetch));
+    expect(body).toContain('2027-01-03');
+    expect(body).toContain('2027-02-03');
+    expect(body).not.toContain(' 2027-');
+  });
+
   it('fails invalid_date_range when date_from is later than date_to', async () => {
     const fetchFake = emptyResults();
     const result = await search({ date_from: '2024-10-01', date_to: '2024-09-30' });

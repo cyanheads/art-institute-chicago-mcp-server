@@ -76,7 +76,7 @@ interface SearchRun {
 type FetchFake = ReturnType<typeof scriptedFetch>;
 
 const FIELDS =
-  'id,title,main_reference_number,fiscal_year,artist_display,artist_id,artist_title,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail';
+  'id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail';
 
 const PAGE_BOUND_RECOVERY =
   'Only the first 1,000 matches of a search are reachable. Narrow artic_search_artworks with filters such as department, artwork_type, or year_from, using values from artic_lookup_vocabulary, and start again at page 1.';
@@ -437,7 +437,7 @@ describe('artic_search_artworks request', () => {
     [
       'material',
       'tm-2451',
-      { term: { 'material_titles.keyword': { value: 'TM-2451', case_insensitive: true } } },
+      { regexp: { 'material_titles.keyword': { value: 'TM[-‐‑–—]2451', case_insensitive: true } } },
     ],
     [
       'style',
@@ -680,9 +680,56 @@ describe('artic_search_artworks request', () => {
     ]);
   });
 
+  it.each(['---', '!!!', '&', '×', '""', '\u0301', '*', '$', ' - * ', '()'])(
+    'refuses artist %j on both surfaces without consulting the museum',
+    async (artist) => {
+      const fetchFake = emptyResults();
+      const result = await search({ artist, query: artist === '---' ? undefined : 'landscape' });
+      const error = errorOf(result);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data).toMatchObject({
+        reason: 'artist_without_terms',
+        retryable: false,
+        recovery: {
+          hint: 'Enter an artist or culture name, such as Claude Monet, or omit artist.',
+        },
+      });
+      const text = markdownText(textOf(result));
+      expect(text).toContain('artist_without_terms');
+      expect(text).toContain(
+        'Enter an artist or culture name, such as Claude Monet, or omit artist.',
+      );
+      expect(text).not.toContain('No artworks matched');
+      expect(fetchFake).not.toHaveBeenCalled();
+    },
+  );
+
+  it('validates query before artist and reserves match-all for query', async () => {
+    const fetchFake = emptyResults();
+    expect(errorOf(await search({ query: '---', artist: '*' })).data.reason).toBe(
+      'query_without_terms',
+    );
+    expect(errorOf(await search({ query: '*', artist: '*' })).data.reason).toBe(
+      'artist_without_terms',
+    );
+    expect(fetchFake).not.toHaveBeenCalled();
+    expect(
+      searchArtworks.errors?.find((entry) => entry.reason === 'artist_without_terms'),
+    ).toMatchObject({
+      severity: 'notice',
+      retryable: false,
+    });
+  });
+
   it.each([
     ['stop words alone', 'The', 'The'],
     ['two stop words alone', 'of the', 'of the'],
+    ['initials alone', 'I A', 'I A'],
+    ['digits', '1950', '1950'],
+    ['non-Latin letters', '王', '王'],
+    ['a star', '★', '★'],
+    ['a copyright symbol', '©', '©'],
+    ['an emoji', '🌸', '🌸'],
     ['stop words alone, led by one the index requires', 'Will the', 'Will the'],
     ['a quoted name', '"the Monet"', '"the Monet"'],
     ['a quoted conjunction', '"Pond and Pond"', '"Pond and Pond"'],
@@ -707,6 +754,7 @@ describe('artic_search_artworks request', () => {
    */
   it.each([
     ['a leading article', 'the Monet', 'Monet'],
+    ['a leading article in a firm', 'The Tiffany Studios', 'Tiffany Studios'],
     ['a stop word inside the name', 'Claude the Monet', 'Claude Monet'],
     ['a credited stop word', 'Master of Palanquinos', 'Master Palanquinos'],
     ['a trailing stop word', 'Monet the', 'Monet'],
@@ -733,11 +781,11 @@ describe('artic_search_artworks request', () => {
   });
 
   it.each([
-    ['Pond and Pond', 'Pond,? (and|\\&),? Pond\\.?'],
-    ['Currier AND Ives', 'Currier,? (and|\\&),? Ives\\.?'],
+    ['Pond and Pond', '(.* )?Pond,? (and|\\&),? Pond\\.?([ ,].*)?'],
+    ['Currier AND Ives', '(.* )?Currier,? (and|\\&),? Ives\\.?([ ,].*)?'],
     ['Caron a Lille', 'Caron,? a,? Lille\\.?'],
     ['Master W A H', 'Master,? W,? A,? H\\.?'],
-  ])('keeps every word of %s and checks the whole credit', async (artist, value) => {
+  ])('keeps every word of %s and checks the credit boundaries', async (artist, value) => {
     const fetchFake = emptyResults();
     const result = await search({ artist, artist_id: 36231, limit: 0 });
     expect(filtersOf(fetchFake)).toEqual([
@@ -756,7 +804,53 @@ describe('artic_search_artworks request', () => {
     expect(contentText(result)).toContain('No artworks matched');
   });
 
-  it('keeps a whole-credit alternate at the page cap alongside a required query word', async () => {
+  it('combines a longer firm credit, typography variants and an ID without splitting the search', async () => {
+    const fetchFake = serve(searchEnvelope([artworkRecord(156538)], 67));
+    const result = await search({
+      artist: 'Adler and Sullivan',
+      query: '*',
+      style: 'Cafe\u0301–ART',
+      subject: 'world’s\t fairs',
+      gallery: 'Gallery\u00a0 240',
+      classification: 'tm-5',
+      place_of_origin: 'Côte   d’Ivoire',
+      limit: 1,
+    });
+    expect(filtersOf(fetchFake)).toEqual([
+      {
+        bool: {
+          should: [
+            { match: { artist_titles: { query: 'Adler and Sullivan', operator: 'and' } } },
+            {
+              regexp: {
+                'artist_titles.keyword': {
+                  value: '(.* )?Adler,? (and|\\&),? Sullivan\\.?([ ,].*)?',
+                  case_insensitive: true,
+                },
+              },
+            },
+          ],
+        },
+      },
+      {
+        regexp: { 'style_titles.keyword': { value: 'Caf[éÉ][-‐‑–—]ART', case_insensitive: true } },
+      },
+      {
+        regexp: {
+          'subject_titles.keyword': { value: "world['‘’]s fairs", case_insensitive: true },
+        },
+      },
+      { term: { classification_ids: 'TM-5' } },
+      { term: { 'place_of_origin.keyword': { value: 'Côte d’Ivoire', case_insensitive: true } } },
+      { term: { 'gallery_title.keyword': { value: 'Gallery 240', case_insensitive: true } } },
+    ]);
+    expect(structuredOf<SearchRun>(result)).toMatchObject({ totalCount: 67, next_page: 2 });
+    expect(contentText(result)).toContain('(id 156538)');
+    expect(contentText(result)).not.toContain('one partner');
+    expect(fetchFake).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a credit alternate at the page cap alongside a required query word', async () => {
     const fetchFake = installAicService(scriptedFetch(numberedSearch(113, artworkRecord)));
     const result = await search({ artist: 'Morris and Co', query: 'morris+the', limit: 100 });
     expect(bodyOf(fetchFake)).toMatchObject({
@@ -768,7 +862,13 @@ describe('artic_search_artworks request', () => {
               bool: {
                 should: [
                   { match: { artist_titles: { query: 'Morris and Co' } } },
-                  { regexp: { 'artist_titles.keyword': { value: 'Morris,? (and|\\&),? Co\\.?' } } },
+                  {
+                    regexp: {
+                      'artist_titles.keyword': {
+                        value: '(.* )?Morris,? (and|\\&),? Co\\.?([ ,].*)?',
+                      },
+                    },
+                  },
                 ],
               },
             },
@@ -1025,7 +1125,7 @@ describe('artic_search_artworks acquisition_year', () => {
   it('describes artist stop words and the unrecorded-year route on the acquired bounds', () => {
     const shape = searchArtworks.input.shape;
     expect(shape.artist.description).toContain(
-      'All words must match except standalone punctuation, a leading The, A or An, and later stop words such as of and the. Other first words (Will Wilson), an inner "and" and the initial A or A. (William A. Davis) stay in the match. For a whole credit, "and" also matches & and bare "a" matches à.',
+      'All words must match except standalone punctuation, a leading The, A or An, and later stop words such as of and the. Other first words (Will Wilson), an inner "and" and the initial A or A. (William A. Davis) stay in the match. Within one credit, "and" also matches & between whole words. Bare "a" matches à only for a whole credit.',
     );
     for (const bound of [shape.acquired_from, shape.acquired_to]) {
       expect(bound.description).toContain(
@@ -1052,6 +1152,153 @@ describe('artic_search_artworks acquisition_year', () => {
 });
 
 // --- Provenance -----------------------------------------------------------------------
+
+describe('publishing level and field-scoped history searches', () => {
+  it('keeps levels as published, including new labels, and omits a missing one', async () => {
+    const fetch = serve(
+      searchEnvelope([
+        { id: 1, publishing_verification_level: 'Web Basic' },
+        { id: 2, publishing_verification_level: 'Study [copy]' },
+        { id: 3, publishing_verification_level: null },
+      ]),
+    );
+    const result = await search({ publishing_level: 'Web Basic' });
+    expect(filtersOf(fetch)).toEqual([{ terms: { publishing_verification_level: ['Web Basic'] } }]);
+    const out = structuredOf<SearchRun>(result);
+    expect(out.artworks.map((row) => row.publishing_level)).toEqual([
+      'Web Basic',
+      'Study [copy]',
+      undefined,
+    ]);
+    expect(out.artworks[2]).not.toHaveProperty('publishing_level');
+    const text = markdownText(textOf(result));
+    expect(text).toContain('Publishing level: Web Basic');
+    expect(text).toContain('Publishing level: Study [copy]');
+    expect(text.match(/Publishing level:/g)).toHaveLength(2);
+  });
+
+  it.each([
+    ['Web Cataloged, Web Everything'],
+    [['Web Cataloged', 'Web Everything', 'Web Cataloged']],
+  ])(
+    'counts a union of levels without losing facets or the unrecorded filter (%j)',
+    async (publishing_level) => {
+      const fetch = serve(
+        searchEnvelope([], 3, {
+          aggregations: {
+            style: { buckets: [{ key: 'Test', doc_count: 2 }], sum_other_doc_count: 0 },
+          },
+        }),
+      );
+      const result = await search({
+        publishing_level,
+        provenance: 'unrecorded',
+        facets: ['style'],
+        limit: 0,
+      });
+      expect(bodyOf(fetch)).toMatchObject({
+        limit: 0,
+        query: {
+          bool: {
+            filter: [
+              { terms: { publishing_verification_level: ['Web Cataloged', 'Web Everything'] } },
+            ],
+            must_not: [{ exists: { field: 'provenance_text' } }],
+          },
+        },
+      });
+      expect(structuredOf<SearchRun>(result)).toMatchObject({
+        totalCount: 3,
+        facets: { style: [{ value: 'Test', count: 2 }] },
+      });
+      expect(contentText(result)).toContain('Test');
+      expect(contentText(result)).toContain('3 total');
+    },
+  );
+
+  it('keeps scoped clauses on a long combined request and gives accurate empty-result guidance', async () => {
+    const fetch = installAicService(scriptedFetch(behindFirewall(emptyResponder)));
+    const result = await search({
+      query: '水'.repeat(200),
+      style: 'Post–Impressionism',
+      artist: 'Adler and Sullivan',
+      provenance: 'recorded',
+      provenance_text: '"Potter Palmer" -Paris',
+      exhibition_text: '"Amon Carter" | Chicago',
+      publishing_level: 'Web Everything',
+      sort: 'date_asc',
+      limit: 0,
+    });
+    const { method, body } = searchCallOf(fetch);
+    expect(method).toBe('POST');
+    expect(body.query).toMatchObject({
+      bool: {
+        filter: expect.arrayContaining([
+          { exists: { field: 'provenance_text' } },
+          {
+            simple_query_string: {
+              query: '"Potter Palmer" -Paris',
+              fields: ['provenance_text'],
+              default_operator: 'and',
+            },
+          },
+          { exists: { field: 'exhibition_history' } },
+          {
+            simple_query_string: {
+              query: '"Amon Carter" | Chicago',
+              fields: ['exhibition_history'],
+              default_operator: 'and',
+            },
+          },
+          { terms: { publishing_verification_level: ['Web Everything'] } },
+        ]),
+      },
+    });
+    const out = structuredOf<SearchRun>(result);
+    expect(out.sort_applied).toBe('date_asc');
+    for (const field of ['provenance_text', 'exhibition_text', 'publishing_level']) {
+      expect(out.notice).toContain(field);
+      expect(contentText(result)).toContain(field);
+    }
+    expect(out.notice).not.toContain('Drop provenance "recorded"');
+  });
+
+  it.each([
+    [{ provenance: 'recorded', provenance_text: 'Palmer' }, 'provenance_text'],
+    [{ publishing_level: 'Web Basic', provenance_text: '-Palmer' }, 'provenance_text'],
+    [{ exhibition_text: '-Chicago' }, 'exhibition_text'],
+  ] as const)('keeps zero-hit advice specific to the text filter for %j', async (input, field) => {
+    emptyResults();
+    const result = await search({ ...input, limit: 0 });
+    for (const surface of [structuredOf<SearchRun>(result).notice, contentText(result)]) {
+      expect(surface).toContain(`Try a different search in ${field} or omit that filter.`);
+    }
+  });
+
+  it('keeps omission distinct from malformed levels and missing search terms', async () => {
+    const fetch = emptyResults();
+    await search({ provenance_text: ' ', exhibition_text: '', publishing_level: '  ' });
+    expect(bodyOf(fetch)).not.toHaveProperty('query');
+    for (const publishing_level of [[], ['Web Basic', 'Wrong'], 'Web']) {
+      expect(errorOf(await search({ publishing_level })).data.reason).toBe('invalid_arguments');
+    }
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{ provenance_text: '---' }, 'history_without_terms'],
+    [{ exhibition_text: '*', query: 'Monet' }, 'history_without_terms'],
+    [{ provenance_text: 'Palmer', provenance: 'unrecorded' }, 'conflicting_provenance'],
+  ] as const)('rejects %j before fetching and explains recovery', async (input, reason) => {
+    const fetch = emptyResults();
+    const result = await search(input);
+    const error = errorOf(result);
+    expect(error.data).toMatchObject({ reason, retryable: false });
+    expect(error.data.recovery?.hint).toContain('provenance_text');
+    expect(textOf(result)).toContain('Recovery:');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+});
 
 describe('artic_search_artworks provenance', () => {
   it('filters on provenance_text and returns the rows on both surfaces', async () => {
@@ -1081,7 +1328,7 @@ describe('artic_search_artworks provenance', () => {
       type: 'string',
       enum: ['recorded', 'unrecorded'],
       description:
-        'recorded keeps only works whose record carries provenance text; unrecorded keeps only works whose record carries none. The filter reads whether text is present, which says nothing about whether the provenance is complete. With acquired_from or acquired_to, works with no recorded acquisition year are still left out.',
+        'recorded keeps only works whose record carries provenance text and unrecorded only those without it. Presence does not establish completeness. Web Basic records lack provenance, exhibition history, publication history and inscriptions. With acquired_from or acquired_to, works with no recorded acquisition year are still left out.',
     });
     expect(schema.required ?? []).not.toContain('provenance');
   });
@@ -1249,7 +1496,7 @@ describe('artic_search_artworks query text', () => {
     emptyResults();
     const result = await search({ query: '*', artwork_type: 'Nope' });
     expect(structuredOf<SearchRun>(result).notice).toBe(
-      `${MATCH_ALL} No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "artwork_type") — values match exactly, ignoring case.`,
+      `${MATCH_ALL} No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "artwork_type"). Use whole values. Case, apostrophe and dash variants, and repeated spaces are ignored.`,
     );
   });
 
@@ -1621,7 +1868,7 @@ describe('artic_search_artworks zero-hit guidance', () => {
 
   it('sends vocabulary filters to artic_lookup_vocabulary by name', async () => {
     expect(await zeroHit({ department: 'Nope' })).toBe(
-      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "department") — values match exactly, ignoring case.',
+      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "department"). Use whole values. Case, apostrophe and dash variants, and repeated spaces are ignored.',
     );
     expect(await zeroHit({ gallery: '240', department: 'Nope' })).toContain(
       '(vocabulary "department", "gallery")',
@@ -1630,7 +1877,7 @@ describe('artic_search_artworks zero-hit guidance', () => {
 
   it('names the material, technique, and theme vocabularies in field table order', async () => {
     expect(await zeroHit({ theme: 'z', material: 'unobtainium', technique: 'y' })).toBe(
-      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "material", "technique", "theme") — values match exactly, ignoring case.',
+      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "material", "technique", "theme"). Use whole values. Case, apostrophe and dash variants, and repeated spaces are ignored.',
     );
     expect(await zeroHit({ gallery: '240', theme: 'z', department: 'Nope' })).toContain(
       '(vocabulary "department", "theme", "gallery")',
@@ -1652,6 +1899,31 @@ describe('artic_search_artworks zero-hit guidance', () => {
       'Resolve the name with artic_search_artists and pass artist_id instead.',
     );
   });
+
+  it.each(['Charles and Ray Eames', 'Charles\tAND\nRay Eames'])(
+    'suggests one partner for %j on both surfaces without dropping the conjunction',
+    async (artist) => {
+      const fetchFake = emptyResults();
+      const result = await search({ artist, artist_id: 36231, limit: 0 });
+      const out = structuredOf<SearchRun>(result);
+      expect(out.notice).toContain('one partner');
+      expect(out.notice).toContain('Ray Eames');
+      expect(out.notice).toContain('Confirm the id');
+      expect(contentText(result)).toContain('Ray Eames');
+      expect(filtersOf(fetchFake)).toHaveProperty(
+        '0.bool.should.0.match.artist_titles.query',
+        artist,
+      );
+      expect(fetchFake).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['Anderson', 'Pond and', 'and Pond', '"Pond and Pond"', 'Caron a Lille', 'Pond and &'])(
+    'omits the partner hint without an inner conjunction in %j',
+    async (artist) => {
+      expect(await zeroHit({ artist })).not.toContain('one partner');
+    },
+  );
 
   it('asks to confirm an artist id', async () => {
     expect(await zeroHit({ artist_id: 5 })).toContain(
@@ -1692,7 +1964,7 @@ describe('artic_search_artworks zero-hit guidance', () => {
     const result = await search({ has_sound: true, on_view_only: true, artwork_type: 'Painting' });
     const { notice } = structuredOf<SearchRun>(result);
     expect(notice).toBe(
-      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "artwork_type") — values match exactly, ignoring case. Drop on_view_only / has_sound to widen the set.',
+      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "artwork_type"). Use whole values. Case, apostrophe and dash variants, and repeated spaces are ignored. Drop on_view_only / has_sound to widen the set.',
     );
     expect(contentText(result)).toContain(`> ${notice}`);
   });
@@ -1717,7 +1989,7 @@ describe('artic_search_artworks zero-hit guidance', () => {
         year_from: 1900,
       }),
     ).toBe(
-      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "department") — values match exactly, ignoring case. Resolve the name with artic_search_artists and pass artist_id instead. Confirm the id with artic_search_artists (ids mode); an agent with no artworks matches nothing. All words must match; try fewer words or quote an exact phrase. Drop public_domain_only to widen the set. Widen year_from/year_to; a work matches when its date span overlaps the range.',
+      'No artworks matched. Check filter values with artic_lookup_vocabulary (vocabulary "department"). Use whole values. Case, apostrophe and dash variants, and repeated spaces are ignored. Resolve the name with artic_search_artists and pass artist_id instead. Confirm the id with artic_search_artists (ids mode); an agent with no artworks matches nothing. All words must match; try fewer words or quote an exact phrase. Drop public_domain_only to widen the set. Widen year_from/year_to; a work matches when its date span overlaps the range.',
     );
   });
 
@@ -2406,9 +2678,12 @@ describe('artic_search_artworks upstream failures', () => {
     expect(errorOf(await pending).code).toBe(JsonRpcErrorCode.RequestCancelled);
   });
 
-  it('declares the seven contract reasons with their codes', () => {
+  it('declares the contract reasons with their codes', () => {
     expect(searchArtworks.errors?.map((entry) => [entry.reason, entry.code])).toEqual([
       ['query_without_terms', JsonRpcErrorCode.ValidationError],
+      ['artist_without_terms', JsonRpcErrorCode.ValidationError],
+      ['history_without_terms', JsonRpcErrorCode.ValidationError],
+      ['conflicting_provenance', JsonRpcErrorCode.ValidationError],
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['invalid_year_range', JsonRpcErrorCode.ValidationError],
       ['conflicting_acquisition_year', JsonRpcErrorCode.ValidationError],
@@ -2420,7 +2695,7 @@ describe('artic_search_artworks upstream failures', () => {
 });
 
 describe('artic_search_artworks past the 2,048-byte GET limit', () => {
-  /** A 115-character query, five filters, and seven facets: 2,328 bytes as a GET query string. */
+  /** A 115-character query, five filters, and seven facets: 2,345 bytes as a GET query string. */
   const LONG_SEARCH = {
     query:
       'portrait of a woman seated in a garden with flowers and a small dog beside her in the afternoon light near a river',
@@ -2462,7 +2737,7 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
     for (const artwork of out.artworks) expect(text).toContain(`(id ${artwork.id})`);
     const sent = searchCallOf(fetchFake);
     expect(sent.method).toBe('POST');
-    expect(getBytes(fetchFake)).toBe(2328);
+    expect(getBytes(fetchFake)).toBe(2345);
     expect(sent.body).toMatchObject({ q: LONG_SEARCH.query, limit: 12 });
     expect(Object.keys(sent.body.aggs as object)).toHaveLength(7);
   });
@@ -2487,7 +2762,26 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
     page: 10,
   });
 
-  it('keeps every filter, facet and ranking term when a whole credit fills the POST body', async () => {
+  it('posts all ten 120-character filters with dash classes, multibyte text and a firm credit', async () => {
+    const fetchFake = installAicService(
+      scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([], 0)))),
+    );
+    const result = await search({
+      ...wideSearch(0),
+      theme: '–'.repeat(120),
+      subject: '水’'.repeat(60),
+    });
+    const sent = searchCallOf(fetchFake);
+    expect(sent.method).toBe('POST');
+    expect(Buffer.byteLength(String(sent.init.body))).toBeLessThan(POST_BODY_LIMIT);
+    expect(JSON.stringify(sent.body)).toContain('[-‐‑–—]'.repeat(120));
+    expect(JSON.stringify(sent.body)).toContain("水['‘’]".repeat(60));
+    expect(JSON.stringify(sent.body)).toContain('artist_titles.keyword');
+    expect(structuredOf<SearchRun>(result)).toMatchObject({ totalCount: 0 });
+    expect(contentText(result)).toContain('No artworks matched');
+  });
+
+  it('keeps every filter, facet and ranking term when a credit fills the POST body', async () => {
     const facets = [...VOCABULARY_FILTERS, 'artist'];
     const aggregations = Object.fromEntries(
       facets.map((name) => [name, { buckets: [], sum_other_doc_count: 0 }]),

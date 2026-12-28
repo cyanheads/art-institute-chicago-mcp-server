@@ -1248,16 +1248,19 @@ describe('AicService listing by ids under the GET limit', () => {
     fetch.mock.calls.map(([url]) => idsOf(url));
 
   /**
-   * `count` distinct 10- and 11-digit ids whose `ids=` query with every section
+   * `count` distinct ids whose `ids=` query with every section
    * comes to exactly `bytes`, measured against the service's own one-id request.
    */
   async function idsOfQueryBytes(count: number, bytes: number): Promise<number[]> {
     const probe = createTestService(scriptedFetch(jsonResponder(envelope([]))));
     await probe.service.getArtworks([1], ALL_SECTIONS, ctx);
     const fixed = queryStringBytes(urlOfCall(probe.fetch)) - 1;
-    const wide = bytes - fixed - 3 * (count - 1) - 10 * count;
-    if (wide < 0 || wide > count) throw new Error(`No ${count} ids make ${bytes} bytes`);
-    return Array.from({ length: count }, (_, i) => (i < wide ? 10 ** 10 : 10 ** 9) + i);
+    const digits = bytes - fixed - 3 * (count - 1);
+    const width = Math.floor(digits / count);
+    return Array.from(
+      { length: count },
+      (_, i) => 10 ** (i < digits % count ? width : width - 1) + i,
+    );
   }
 
   it('fetches 100 eleven-digit ids with every section in GETs that fit, all reported missing', async () => {
@@ -1281,7 +1284,7 @@ describe('AicService listing by ids under the GET limit', () => {
     const { service, fetch } = createTestService(scriptedFetch(jsonResponder(envelope([]))));
     await service.getArtworks(ids, ALL_SECTIONS, ctx);
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(queryStringBytes(urlOfCall(fetch))).toBe(1_598);
+    expect(queryStringBytes(urlOfCall(fetch))).toBe(1_556);
     expect(idsSent(fetch)).toEqual([ids]);
   });
 
@@ -1292,8 +1295,8 @@ describe('AicService listing by ids under the GET limit', () => {
     [6, 'the default sections', [100], DEFAULT],
     [11, 'the default sections', [100], DEFAULT],
     [10, 'every section', [100], ALL_SECTIONS],
-    [11, 'every section', [96, 4], ALL_SECTIONS],
-    [16, 'every section', [71, 29], ALL_SECTIONS],
+    [11, 'every section', [99, 1], ALL_SECTIONS],
+    [16, 'every section', [73, 27], ALL_SECTIONS],
   ])('sends 100 %i-digit ids with %s as GETs of %j ids', async (digits, _name, sizes, sections) => {
     const ids = idsOfWidth(digits);
     const { service, fetch } = createTestService(
@@ -2691,9 +2694,47 @@ describe('AicService.searchArtworks', () => {
   it('requests exactly the documented field allowlist', async () => {
     const { body } = await run({});
     expect(body.fields).toBe(
-      'id,title,main_reference_number,fiscal_year,artist_display,artist_id,artist_title,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail',
+      'id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail',
     );
   });
+
+  it.each([true, false])(
+    'proves a zero count when the vocabulary alone overflows (artist %s)',
+    async (includeArtist) => {
+      const wide = 'Ä'.repeat(120);
+      const { service, fetch } = createTestService(scriptedFetch(behindFirewall(emptyResponder)));
+      const { total, artworks } = await service.searchArtworks(
+        artworkParams({
+          ...(includeArtist ? { artist: 'Adler and Sullivan' } : {}),
+          department: wide,
+          artwork_type: wide,
+          style: wide,
+          classification: wide,
+          material: wide,
+          subject: wide,
+          theme: wide,
+          technique: wide,
+          gallery: wide,
+          place_of_origin: wide,
+          query: '水'.repeat(200),
+          provenance_text: '水'.repeat(200),
+          exhibition_text: '水'.repeat(200),
+          limit: 100,
+          page: 10,
+        }),
+        ctx,
+      );
+      expect(total).toBe(0);
+      expect(artworks).toEqual([]);
+      expect(fetch).toHaveBeenCalledTimes(1);
+      const sent = searchCallOf(fetch);
+      expect(
+        sent.body.limit ?? JSON.parse(new URL(sent.url).searchParams.get('params') ?? '{}').limit,
+      ).toBe(0);
+      expect(Buffer.byteLength(String(sent.init.body))).toBeLessThan(POST_BODY_LIMIT);
+      expect(JSON.stringify(sent.body.query)).toContain('keyword');
+    },
+  );
 
   it('filters text through a simple_query_string must clause and keeps q for ranking', async () => {
     const { body, result } = await run({ query: 'water lilies' });
@@ -2845,6 +2886,42 @@ describe('AicService.searchArtworks', () => {
 
   describe('provenance', () => {
     const HAS_TEXT = { exists: { field: 'provenance_text' } };
+    it('requires each searched field even for exclusions and keeps ranking independent', async () => {
+      const { body } = await run({
+        query: 'Monet',
+        provenance: 'recorded',
+        provenance_text: '-Palmer',
+        exhibition_text: '"Amon Carter" | Paris',
+        publishing_level: ['Web Cataloged', 'Web Everything'],
+        limit: 0,
+      });
+      expect(body.q).toBe('Monet');
+      expect(body.query).toEqual({
+        bool: {
+          must: [{ simple_query_string: { query: 'Monet', default_operator: 'and' } }],
+          filter: [
+            HAS_TEXT,
+            {
+              simple_query_string: {
+                fields: ['provenance_text'],
+                query: '-Palmer',
+                default_operator: 'and',
+              },
+            },
+            { exists: { field: 'exhibition_history' } },
+            {
+              simple_query_string: {
+                fields: ['exhibition_history'],
+                query: '"Amon Carter" | Paris',
+                default_operator: 'and',
+              },
+            },
+            { terms: { publishing_verification_level: ['Web Cataloged', 'Web Everything'] } },
+          ],
+        },
+      });
+    });
+
     const PLACEHOLDER_STARTS = [
       { range: { date_start: { lt: -8000 } } },
       { range: { date_start: { gt: 2100 } } },
@@ -4453,7 +4530,7 @@ describe('AicService agents', () => {
       const { service, fetch } = createTestService(scriptedFetch(jsonResponder(envelope([]))));
       await service.getAgents(ids, ctx);
       expect(fetch).toHaveBeenCalledTimes(1);
-      expect(queryStringBytes(urlOfCall(fetch))).toBe(2_026);
+      expect(queryStringBytes(urlOfCall(fetch))).toBe(2_008);
       expect(idsOf(urlOfCall(fetch))).toEqual(ids);
     });
   });
@@ -5145,7 +5222,7 @@ describe('AicService search paging', () => {
       'searchArtworks',
       (service, paging) => service.searchArtworks(artworkParams(paging), ctx),
       (paging) =>
-        `{${paging},"fields":"id,title,main_reference_number,fiscal_year,artist_display,artist_id,artist_title,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail"}`,
+        `{${paging},"fields":"id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail"}`,
     ],
     [
       'searchAgents',

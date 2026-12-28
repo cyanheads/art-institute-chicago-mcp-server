@@ -8,12 +8,8 @@
 import { McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { type Mock, vi } from 'vitest';
-import {
-  AicService,
-  type AicServiceOptions,
-  type ArtworkSearchParams,
-  type FetchFn,
-} from '@/services/aic/aic-service.js';
+import type { AicServiceOptions, FetchFn } from '@/services/aic/aic-client.js';
+import { AicService, type ArtworkSearchParams } from '@/services/aic/aic-service.js';
 import {
   API_INVALID_LIMIT_BODY,
   API_INVALID_RESULTS_BODY,

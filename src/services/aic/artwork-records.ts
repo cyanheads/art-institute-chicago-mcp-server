@@ -28,7 +28,7 @@ export const DESCRIPTION_ATTRIBUTION =
 
 /** Citation the `/sections` license asks for; its envelope's `info.license_text` travels beside it. */
 export const PUBLICATION_CITATION =
-  "Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — cite the section's web_url.";
+  'Publication sections © Art Institute of Chicago and third parties, https://www.artic.edu/terms — credit the author and the museum, and cite the section title, publication title and original web_url.';
 
 /** Joins kind names for a notice: `a`, `a and b`, `a, b, and c`. */
 const KIND_LIST = new Intl.ListFormat('en');
@@ -281,12 +281,16 @@ async function attachLinkedRecords(
         : `Linked ${kind} are capped at ${MAX_RELATED_MEDIA} per call; artwork ${capped.join(', ')} is missing some or all of them. Call artic_get_artworks with fewer ids to load them.`,
     );
   }
+  const hasSections = artworks.some((artwork) => artwork.publication_sections !== undefined);
+  if (hasSections && !sections.license_text) {
+    notices.push(
+      'Publication terms are unknown because the museum supplied no license text for the linked sections. Check the original catalogue before reuse.',
+    );
+  }
   return {
     artworks,
     notices,
-    ...(artworks.some((artwork) => artwork.publication_sections !== undefined)
-      ? { publication_license_text: sections.license_text }
-      : {}),
+    ...(hasSections ? { publication_license_text: sections.license_text } : {}),
   };
 }
 

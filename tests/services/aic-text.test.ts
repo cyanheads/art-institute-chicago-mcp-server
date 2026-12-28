@@ -528,6 +528,7 @@ describe('vocabularyInput', () => {
 
   it('trims titles', () => {
     expect(field.parse('  Prints  ')).toBe('Prints');
+    expect(field.parse('prints \n\u00a0  and\t drawings')).toBe('prints and drawings');
   });
 
   it('keeps a composed (NFC) accented title as written', () => {
@@ -593,6 +594,7 @@ describe('galleryInput', () => {
   });
 
   it('enforces the max length on the expanded value', () => {
+    expect(field.parse('Gallery\t\u00a0 240')).toBe('Gallery 240');
     expect(galleryInput(13).safeParse('12345').success).toBe(true);
     expect(galleryInput(13).safeParse('123456').success).toBe(false);
   });
@@ -2189,6 +2191,25 @@ describe('artistMatchText', () => {
 });
 
 describe('artistCreditPattern', () => {
+  it('keeps bare a on the entire credit, including when paired with and', () => {
+    for (const [name, credit] of [
+      ['Caron a Lille', 'Caron a Lille'],
+      ['Caron a Lille and Sons', 'Caron a Lille & Sons'],
+    ] as const) {
+      const pattern = artistCreditPattern(name);
+      expect(pattern).toBeDefined();
+      const match = new RegExp(`^${pattern}$`);
+      expect(match.test(credit)).toBe(true);
+      expect(match.test(`${credit}, Architects`)).toBe(false);
+      expect(match.test(`Maison ${credit}`)).toBe(false);
+    }
+  });
+
+  it('leaves a trailing stop word to the analyzer', () => {
+    expect(artistMatchText('Perkins and Will')).toBe('Perkins and');
+    expect(artistCreditPattern('Perkins and Will')).toBeUndefined();
+  });
+
   it.each([
     ['The Currier\tAND\nIves', '(The )?Currier,? (and|\\&),? Ives\\.?'],
     ['& Currier and Ives /', 'Currier,? (and|\\&),? Ives\\.?'],
@@ -2208,8 +2229,45 @@ describe('artistCreditPattern', () => {
       'Shreve, Crump and Low Department Store, Arts and Crafts Shop',
       'Shreve,? Crump,? (and|\\&),? Low,? Department,? Store,? Arts,? (and|\\&),? Crafts,? Shop\\.?',
     ],
-  ])('matches only whole credits for %j', (name, pattern) => {
-    expect(artistCreditPattern(name)).toBe(pattern);
+  ])('keeps all words and punctuation variants for %j', (name, pattern) => {
+    const expected = name.startsWith('Caron') ? pattern : `(.* )?${pattern}([ ,].*)?`;
+    expect(artistCreditPattern(name)).toBe(expected);
+  });
+
+  it.each([
+    ['Adler and Sullivan', 'Adler & Sullivan, Architects'],
+    ['Baker and Record', 'Baker & Record, Photographers'],
+    ['Kaufmann and Fabry', 'Kaufmann & Fabry Co.'],
+    ['Ronan and Erwan Bouroullec', 'Ronan & Erwan Bouroullec Design'],
+    ['Owings and Merrill', 'Skidmore, Owings & Merrill'],
+    ['the Field AND Co', 'Marshall Field & Co. Craft Shop'],
+    ['J. and L. Lobmeyr', 'J. & L. Lobmeyr'],
+    ['Sackett and Wilhelms Litho. and Prt. Co.', 'Sackett & Wilhelms Litho. & Prt. Co.'],
+    [
+      'Shreve Crump and Low Department Store Arts and Crafts Shop',
+      'Shreve, Crump & Low Department Store, Arts and Crafts Shop',
+    ],
+  ])('finds whole words of %j within the credit %j', (name, credit) => {
+    const pattern = artistCreditPattern(name);
+    expect(pattern).toBeDefined();
+    expect(new RegExp(`^${pattern}$`, 'i').test(credit)).toBe(true);
+  });
+
+  it.each([
+    ['Adler and Sulliva', 'Adler & Sullivan, Architects'],
+    ['dler and Sullivan', 'Adler & Sullivan, Architects'],
+    ['Adle and Sullivan', 'Adler & Sullivan, Architects'],
+    ['Adler and Sullivan', 'Adler & Sullivans, Architects'],
+    ['Adler and Sullivan', 'Sadler & Sullivan'],
+    ['Claude and Monet', 'Claude Monet'],
+    ['Pond and Pond', 'Clayton Pond'],
+    ['Charles and Ray Eames', 'Charles Eames'],
+    ['Charles and Ray Eames', 'Ray Eames'],
+    ['A-B and (C.*)', 'A-B & Cxx'],
+  ])('never widens %j to %j', (name, credit) => {
+    const pattern = artistCreditPattern(name);
+    expect(pattern).toBeDefined();
+    expect(new RegExp(`^${pattern}$`, 'i').test(credit)).toBe(false);
   });
 
   it.each(['"Currier and Ives"', 'the and of', 'Caron A. Lille', 'A. Carter', 'Pond and'])(
@@ -2390,9 +2448,9 @@ describe('vocabularyFilterClause', () => {
     expect(
       vocabularyFilterClause('classification', 'gelatin silver (developing-out-paper) pr'),
     ).toEqual({
-      term: {
+      regexp: {
         'classification_titles.keyword': {
-          value: 'gelatin silver (developing-out-paper) pr',
+          value: 'gelatin silver \\(developing[-‐‑–—]out[-‐‑–—]paper\\) pr',
           case_insensitive: true,
         },
       },
@@ -2401,13 +2459,13 @@ describe('vocabularyFilterClause', () => {
 
   it('does not treat a mismatched id shape as an id', () => {
     expect(vocabularyFilterClause('artwork_type', 'TM-5')).toEqual({
-      term: { 'artwork_type_title.keyword': { value: 'TM-5', case_insensitive: true } },
+      regexp: { 'artwork_type_title.keyword': { value: 'TM[-‐‑–—]5', case_insensitive: true } },
     });
     expect(vocabularyFilterClause('department', 'TM-5')).toEqual({
-      term: { 'department_title.keyword': { value: 'TM-5', case_insensitive: true } },
+      regexp: { 'department_title.keyword': { value: 'TM[-‐‑–—]5', case_insensitive: true } },
     });
     expect(vocabularyFilterClause('style', 'PC-5')).toEqual({
-      term: { 'style_titles.keyword': { value: 'PC-5', case_insensitive: true } },
+      regexp: { 'style_titles.keyword': { value: 'PC[-‐‑–—]5', case_insensitive: true } },
     });
   });
 
@@ -2444,7 +2502,6 @@ describe('vocabularyFilterClause', () => {
     ['material', 'material_titles.keyword', 'gold leaf'],
     ['material', 'material_titles.keyword', 'PAPER (FIBER PRODUCT)'],
     ['technique', 'technique_titles.keyword', 'weaving on loom with jacquard attachment'],
-    ['technique', 'technique_titles.keyword', '3-d printing'],
     ['theme', 'theme_titles.keyword', 'Women artists'],
     ['theme', 'theme_titles.keyword', 'contemporary works by bipoc artists, summer 2021'],
   ] as const)('routes a %s title to %s, case-insensitively', (filter, field, value) => {
@@ -2459,7 +2516,7 @@ describe('vocabularyFilterClause', () => {
     ['theme', 'theme_titles.keyword'],
   ] as const)('has no id route for %s', (filter, field) => {
     expect(vocabularyFilterClause(filter, 'TM-2451')).toEqual({
-      term: { [field]: { value: 'TM-2451', case_insensitive: true } },
+      regexp: { [field]: { value: 'TM[-‐‑–—]2451', case_insensitive: true } },
     });
   });
 });
@@ -2550,7 +2607,6 @@ describe('vocabularyFilterClause with non-ASCII cased letters', () => {
 
   it.each([
     ['ASCII only, with reserved characters', 'paper (fiber product)'],
-    ['an en dash', '2020–21 acquisitions by BIPOC artists'],
     ['a sharp s, whose uppercase is two letters', 'Straße'],
     ['a dotted capital I, whose lowercase is two characters', 'İznik'],
     ['an uncased script', '漢字'],
@@ -2654,6 +2710,49 @@ describe('vocabularyFilterClause with non-ASCII cased letters', () => {
   });
 });
 
+describe('vocabulary typography', () => {
+  it.each([
+    ['technique', '3-d printing', '3[-‐‑–—]d printing'],
+    [
+      'theme',
+      '2020–21 acquisitions by BIPOC artists',
+      '2020[-‐‑–—]21 acquisitions by BIPOC artists',
+    ],
+    ['style', 'Post—Impressionism', 'Post[-‐‑–—]Impressionism'],
+    ['subject', 'world’s fairs', "world['‘’]s fairs"],
+  ] as const)('matches a whole %s title for %j', (filter, value, pattern) => {
+    expect(regexpOf(filter, value)).toBe(pattern);
+    expect(luceneMatches(pattern, value)).toBe(true);
+    expect(luceneMatches(pattern, `Chicago ${value}`)).toBe(false);
+    expect(luceneMatches(pattern, value.replace(/[-–—’]/u, ''))).toBe(false);
+    expect(luceneMatches(pattern, value.replace(/[-–—’]/u, ' '))).toBe(false);
+  });
+
+  it.each(VOCABULARY_FILTERS)(
+    'applies punctuation rules to %s, retaining place terms',
+    (filter) => {
+      for (const chars of ["'‘’", '-‐‑–—']) {
+        for (const typed of chars) {
+          const value = `É[${typed}.*]`;
+          if (filter === 'place_of_origin') {
+            expect(vocabularyFilterClause(filter, value)).toEqual({
+              term: { 'place_of_origin.keyword': { value, case_insensitive: true } },
+            });
+            continue;
+          }
+          const pattern = regexpOf(filter, value);
+          for (const stored of chars) {
+            expect(luceneMatches(pattern, `é[${stored}.*]`)).toBe(true);
+          }
+          expect(luceneMatches(pattern, 'E[-.*]')).toBe(false);
+          expect(luceneMatches(pattern, 'é[.*]')).toBe(false);
+          expect(luceneMatches(pattern, 'é[ .*]')).toBe(false);
+        }
+      }
+    },
+  );
+});
+
 describe('containsPattern', () => {
   const matches = (text: string, value: string) =>
     new RegExp(`^${containsPattern(text)}$`).test(value);
@@ -2669,9 +2768,9 @@ describe('containsPattern', () => {
 
   it('gives no two letters a shared character, so the include automaton stays the size of the text', () => {
     const owner = new Map<number, string>();
-    for (const letter of 'abcdefghijklmnopqrstuvwxyz') {
+    for (const letter of "abcdefghijklmnopqrstuvwxyz-'") {
       const pattern = new RegExp(`^${letterClass(letter)}$`);
-      for (let code = 0; code <= 0x1eff; code++) {
+      for (let code = 0; code <= 0x2019; code++) {
         if (!pattern.test(String.fromCodePoint(code))) continue;
         expect(owner.get(code), `U+${code.toString(16)} in ${letter}`).toBeUndefined();
         owner.set(code, letter);
@@ -2693,10 +2792,25 @@ describe('containsPattern', () => {
     expect(matches('impress', 'Cubism')).toBe(false);
   });
 
-  it('keeps digits and whitespace literal', () => {
+  it('keeps digits literal and folds whitespace runs to one space', () => {
     expect(containsPattern('a 1')).toBe(`.*${letterClass('a')} 1.*`);
     expect(matches('gallery 2', 'Gallery 240')).toBe(true);
+    expect(matches('gallery\t \n\u00a02', 'Gallery 240')).toBe(true);
+    expect(matches('gallery\t 2', 'Gallery240')).toBe(false);
   });
+
+  it.each(["'‘’", '-‐‑–—'])(
+    'matches %j both ways alongside accents and literal operators',
+    (chars) => {
+      for (const typed of chars) {
+        for (const stored of chars) {
+          expect(matches(`é${typed}.*`, `abcE${stored}.*def`)).toBe(true);
+        }
+        expect(matches(`é${typed}.*`, 'abcE.*def')).toBe(false);
+        expect(matches(`é${typed}.*`, 'abcE .*def')).toBe(false);
+      }
+    },
+  );
 
   it('escapes every regex metacharacter', () => {
     expect(containsPattern('a.b')).toBe(`.*${letterClass('a')}\\.${letterClass('b')}.*`);
@@ -2725,7 +2839,7 @@ describe('containsPattern', () => {
       '>',
       '~',
     ]) {
-      expect(containsPattern(meta)).toBe(`.*\\${meta}.*`);
+      expect(containsPattern(meta)).toBe(meta === '-' ? '.*[-‐‑–—].*' : `.*\\${meta}.*`);
     }
   });
 
