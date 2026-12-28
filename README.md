@@ -1,13 +1,13 @@
 <div align="center">
   <h1>@cyanheads/art-institute-chicago-mcp-server</h1>
-  <p><b>Search the Art Institute of Chicago collection: artworks, artists, exhibitions, and audio guides via MCP. STDIO or Streamable HTTP.</b>
-  <div>6 Tools • 1 Resource</div>
+  <p><b>Search Art Institute of Chicago artworks, artists, exhibitions, audio, catalogues, events and hours via MCP. STDIO or Streamable HTTP.</b>
+  <div>9 Tools • 1 Resource</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-0.4.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/art-institute-chicago-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/art-institute-chicago-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/art-institute-chicago-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-0.4.3-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/art-institute-chicago-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/@cyanheads/art-institute-chicago-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/@cyanheads/art-institute-chicago-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,18 +29,21 @@
 
 ## Overview
 
-The Art Institute of Chicago's collection: about 133,000 artworks, plus artists, exhibitions, and audio-guide stops. Search with filters and facet counts, read full records with provenance and IIIF image URLs, and search audio-guide transcripts. No API key required.
+Search about 133,000 Art Institute of Chicago artworks, trace ownership and exhibition histories, and read scholarly catalogue entries. Plan a visit with gallery locations, audio-guide transcripts, upcoming events and current hours. No API key required.
 
 ### Tools
 
 | Tool | Description |
 |:---|:---|
 | `artic_search_artworks` | Search artworks by text and filters, with facet counts and date or acquisition-year sorting |
-| `artic_get_artworks` | Fetch full records for up to 100 artworks: description, provenance, histories, image URLs with rights status, related media, links to scholarly catalogue entries |
+| `artic_get_artworks` | Read up to 100 works with named credits, histories, IIIF images and rights, related media and catalogue references |
 | `artic_search_artists` | Find artists, cultures, and organizations by name or id, with available Getty ULAN identifiers, life dates, artwork counts, and sample works |
 | `artic_search_exhibitions` | Search past, current, and upcoming exhibitions by text, date, artwork id, or artist id |
 | `artic_search_audio_guide` | Search audio-guide stops by text: title, MP3 URL, and transcript |
 | `artic_lookup_vocabulary` | List the values a search filter accepts, with artwork counts |
+| `artic_search_catalogues` | Search catalogue titles and text by phrase, artwork or publication |
+| `artic_read_catalogue_section` | Read a section or named part and locate passages by phrase |
+| `artic_find_events` | Find public programs by date and text, or check public and member hours |
 
 ### Resources
 
@@ -54,7 +57,7 @@ The Art Institute of Chicago's collection: about 133,000 artworks, plus artists,
 
 | Skill | Description |
 |:---|:---|
-| `art-institute-chicago-guide` | Gates and workflows the tool descriptions don't carry: finding works by an artist or culture, a work's exhibition history, counts past the 1,000-match window, provenance research and acquisition years, audio-guide stops versus linked media, accent-exact filter values, and reuse terms per output |
+| `art-institute-chicago-guide` | Follow artist credits, research provenance and exhibitions, count results past the search window, read catalogue sections, match audio stops to works and interpret visit schedules and reuse terms |
 
 The server serves it over MCP as `skill://art-institute-chicago-guide/SKILL.md`; it also ships in `skills/` in the npm package and Docker image.
 
@@ -67,8 +70,10 @@ Keep the same requested limit when following `next_page`. A page must start with
 ### `artic_search_artworks` <sub>tool</sub>
 
 - `query` (every word must match, except common English words such as the and of and punctuation standing alone such as `&`, which are ignored; `"exact phrase"`, `-exclude`, `water + lilies`, and `a | b` work; it needs a word or number, and `*` alone matches every artwork) plus filters `artist`, `artist_id`, `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, `gallery`, `year_from` / `year_to` (date-span overlap, negative for BCE), `acquired_from` / `acquired_to` (fiscal year of acquisition, inclusive; works with no recorded year never match), `acquisition_year` (`recorded` or `unrecorded`), `provenance` (`recorded` or `unrecorded`: whether the record carries provenance text, not whether the provenance is complete), `public_domain_only`, `on_view_only`, `has_image` (a primary or an alternate image), and `has_sound` (linked sound recordings), combined with AND
-- The `artist` filter keeps the `and` in `Pond and Pond`. For a full credit, `Currier and Ives` also finds `Currier & Ives` and `Caron a Lille` finds `Caron à Lille`. Use `artist_id` to select a particular person or firm.
-- Up to 100 rows per page (default 10), within the first 1,000 matches; rows carry `main_reference_number` and, when recorded, `acquisition_fiscal_year`. `sort` is `relevance`, `date_asc`, `date_desc`, `acquired_desc` (recent acquisitions first), or `acquired_asc`; works missing the sorted field come last, and `sort_applied` reports `popularity` when relevance had no query text
+- Restrict a phrase to one history with `provenance_text` or `exhibition_text`. Both support exclusions and OR. Each requires text in that field. Combining `provenance_text` with `provenance: "unrecorded"` fails with `conflicting_provenance`.
+- Filter by one or more museum publishing levels. For fuller records without provenance text, use `{"publishing_level":["Web Cataloged","Web Everything"],"provenance":"unrecorded"}`. This excludes `Web Basic` and records of unknown level.
+- The `artist` filter keeps the conjunction in `Pond and Pond`. `Adler and Sullivan` finds `Adler & Sullivan, Architects`. For separate credits, try one partner’s name. A whole credit like `Caron a Lille` also matches `Caron à Lille`. Select a particular credit with `artist_id`. A blank name leaves the filter unset. Punctuation alone fails with `artist_without_terms`.
+- Up to 100 rows per page (default 10), within the first 1,000 matches; rows carry `main_reference_number` and, when recorded, `acquisition_fiscal_year` and `publishing_level`. `sort` is `relevance`, `date_asc`, `date_desc`, `acquired_desc` (recent acquisitions first), or `acquired_asc`; works missing the sorted field come last, and `sort_applied` reports `popularity` when relevance had no query text
 - `facets` adds the top 15 values for any of 11 fields (the ten vocabularies and `artist`; `artist` counts every credited artist and rows carry `artist_id`); `limit: 0` returns counts only
 - To review acquisitions since 1933, search with `acquired_from: 1933`, then replace that bound with `acquisition_year: "unrecorded"` for the works whose dates are unknown. Combining `unrecorded` with either acquisition bound fails with `conflicting_acquisition_year`.
 
@@ -78,7 +83,9 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 - `ids` takes up to 1,000 entries (comma strings up to 100,000 characters); blanks and duplicates are dropped and artwork page URLs are read as ids. The first 100 are fetched; `sections` chooses from description and provenance (default), exhibition_history, publication_history, and catalogue, and is the size lever: every section on 100 well-documented works comes to about 1.5 MB
 - Records return whole, in request order. `missing_ids` lists ids the museum doesn't have; `deferred_ids` lists ids past the first 100, to pass to the same tool again
-- `include_related_media` (default on) loads up to 100 each of the linked sound recordings (lectures, audio stops), text documents, and publication sections (links to the museum's online scholarly catalogue entries), in one extra request per kind linked; `description_attribution` appears whenever CC BY description text is returned, and `publication_license_text` with `publication_citation` whenever a record carries `publication_sections`
+- `artist_names` follows `artist_ids` when every id has a matching name. Use the paired values even if the display credit lists people in another order. `publishing_level` is present when recorded.
+- `include_related_media` (default on) loads up to 100 each of the linked sound recordings (lectures, audio stops), text documents, and publication sections (catalogue references), in one extra request per kind linked; `description_attribution` appears whenever CC BY description text is returned, and `publication_license_text` with `publication_citation` whenever a record carries `publication_sections`
+- Original catalogue addresses can redirect to the [migration notice](https://www.artic.edu/digital-catalogue-migration-project), which links republished volumes. Use `publication_sections[].id` to read the text.
 
 ---
 
@@ -104,6 +111,7 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 - `query` is required and matches stop titles and transcripts (every word except common English words such as the and of and punctuation standing alone such as `&`, which are ignored; it needs a word or number, and `*` alone matches every stop); up to 100 whole stops per page (default 2)
 - Each stop has `title`, `audio_url` (MP3), and `transcript` but no artwork id; every response carries `license_text` and `source_citation` (content is for noncommercial educational and personal use)
+- When matching the stop to a work, omit a tour name such as `(The Essentials Tour)`. Keep parentheses that belong to the artwork title.
 
 ---
 
@@ -111,6 +119,29 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 - `vocabulary` is one of `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, or `gallery`; optional `contains` substring (ignoring case and accents, so `applique` finds `appliqué (technique)`), `public_domain_only`, and up to 10,000 values per call (default 25), continued with `offset` and `next_offset`
 - Values come back most common first with `artwork_count`, in the exact form the `artic_search_artworks` filter of the same name accepts; `filter_param` names that filter
+- Both lookups and artwork filters ignore case, straight versus curly apostrophes, common dash variants and extra spaces. Accents still matter for whole values except in `place_of_origin`.
+
+---
+
+### `artic_search_catalogues` <sub>tool</sub>
+
+- Supply at least one of `query`, `artwork_id` and `publication_id`. Text searches titles and full content. All supplied filters apply together. Results include essays and letters without artwork links.
+- Results contain section metadata. Pass the section `id` to the reader. The number at the end of the original URL can differ.
+
+---
+
+### `artic_read_catalogue_section` <sub>tool</sub>
+
+- Pass `id` to get an outline and the first 20,000 Unicode code points of text. Use `part` to select a named part. Follow `next_offset` with the same selection, or change the page length with `limit`.
+- For example, `{"id":36702616178,"part":"technical_report","find":"pinkish-beige"}` locates a passage about Monet’s ground layers. `find` searches from `offset` through the end of the selection, ignoring case, accents and quote and dash styles. Pass a match offset back without `find` to read from there.
+
+---
+
+### `artic_find_events` <sub>tool</sub>
+
+- Use `date_from` and `date_to` for inclusive Chicago dates from today onward. `query` searches text. Check the description for audience restrictions.
+- Dates of a recurring program share an `event_id`. Read the booking note alongside ticket, registration and access flags. They can disagree.
+- Use `limit: 0` for current weekday hours alone. Closed days omit times. Check the holiday note before applying the schedule to a later week.
 
 ---
 
@@ -133,13 +164,13 @@ Art Institute-specific:
 
 Agent-friendly output:
 
-- Rights travel with the data: `image.rights` (`public_domain` / `in_copyright`) on every image, with the 1686 px URL only where reuse is allowed and the source is at least that wide; the API's `license_text` verbatim; `description_attribution` when CC BY text is returned; `source_citation` on audio-guide results; `publication_license_text` and `publication_citation` with publication sections
-- Partial results instead of failures: `artic_get_artworks` reports `missing_ids` and `deferred_ids`, and when a secondary lookup (related media, publication sections, alternate image widths, artist counts) fails, the primary records still return with a `notice` naming what is missing
+- Rights travel with the data: `image.rights` (`public_domain` / `in_copyright`) on every image, with the 1686 px URL only where reuse is allowed and the source is at least that wide; the API's `license_text` verbatim; `description_attribution` when CC BY text is returned; `source_citation` on audio-guide, catalogue and visit results; `publication_license_text` and `publication_citation` with publication sections
+- Partial results instead of failures: `artic_get_artworks` reports `missing_ids` and `deferred_ids`, and when a secondary lookup (related media, publication sections, alternate image widths, artist counts, event details or hours) fails, the primary records still return with a `notice` naming what is missing
 - Paging that names the next move: `totalCount`, `has_more`, `next_page`, and a `notice` for the next page, the 1,000-match ceiling, or the filter to loosen after zero hits
 
 ## Data and licensing
 
-The Art Institute of Chicago licenses its API data by surface, and the server passes the API's own `license_text` through with every artwork, artist, exhibition, and audio-guide result:
+The museum sets terms by content type. Artwork, artist, exhibition, audio, catalogue and visit results include the API’s `license_text`.
 
 | Content | Terms |
 |:---|:---|
@@ -147,7 +178,7 @@ The Art Institute of Chicago licenses its API data by surface, and the server pa
 | Artwork `description` text | CC BY 4.0: credit the Art Institute of Chicago and cite the record's `web_url` |
 | Artwork images | Reusable only for public-domain works (`image.rights: "public_domain"`, CC0); other images need a rights check |
 | Publication sections (scholarly catalogue entries) | Noncommercial educational and personal use, with copyright notices kept and the source cited |
-| Audio-guide content | Noncommercial educational and personal use, with copyright notices kept and the source cited |
+| Audio-guide content, events and hours | Noncommercial educational and personal use, with copyright notices kept and the source cited |
 
 This server is an independent project and is not affiliated with or endorsed by the Art Institute of Chicago.
 
@@ -155,7 +186,7 @@ This server is an independent project and is not affiliated with or endorsed by 
 
 - Only the first 1,000 matches of any search are reachable without an authenticated key. Broad questions need filters or facets.
 - The API's limit of 60 requests a minute is per egress IP, so every client behind one IP shares it. A call that cannot start within its 20-second budget fails as `rate_limited`.
-- Curatorial text is sparse: about 10% of artworks have a `description`, and about 73% carry no provenance text (97,960 of 133,375, 2026-11-24). About 1% of artists have a biography, and there is no nationality field, only `artist_display` prose.
+- Curatorial text is sparse: about 10% of artworks have a `description`, and about 73% carry no provenance text (97,960 of 133,375, 2026-11-24). `Web Basic` records lack provenance, exhibition history, publication history and inscriptions. About 1% of artists have a biography, and there is no nationality field, only `artist_display` prose.
 - About 15 artworks carry placeholder years and about 4,900 carry no dates; neither matches a year filter.
 - About a third of artworks (47,677 of 133,165, 2026-11-03) have no recorded acquisition fiscal year; they never match `acquired_from` / `acquired_to` and sort last by acquisition year.
 - Some vocabulary titles are stored cut at 40 characters in the museum's data (`gelatin silver (developing-out-paper) pr`). Pass values as `artic_lookup_vocabulary` lists them.
@@ -224,7 +255,7 @@ When on, the server sends a summary to `https://telemetry.cyanheads.com/v1/repor
 
 ### Local development
 
-Requires [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+Requires [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 - **Clone and install:**
 
@@ -268,9 +299,9 @@ The image defaults to HTTP transport, stateless session mode, and logs to `/var/
 |:---|:---|
 | `src/index.ts` | `createApp()` entry point: registers the tools and resource, sets the server instructions, and starts and stops the API service. |
 | `src/config` | Zod validation for `AIC_CONTACT`, `AIC_REQUESTS_PER_MINUTE` and `AIC_CLAMP_LIMITS`. |
-| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and the artwork output schema they share. |
+| `src/mcp-server/tools` | Tool definitions (`*.tool.ts`) and shared artwork and catalogue output schemas. |
 | `src/mcp-server/resources` | The `artic://artworks/{id}` resource. |
-| `src/services/aic` | Art Institute API client: pacing, retries, response cache, HTML-to-text, IIIF URL construction, and the artwork and artist record builders. |
+| `src/services/aic` | Shared HTTP client, search queries, HTML conversion, image URLs and museum records. |
 | `skills/` | The published `art-institute-chicago-guide` Agent Skill, served over MCP. |
 | `tests/` | Unit and integration tests, mirroring the `src/` structure. |
 

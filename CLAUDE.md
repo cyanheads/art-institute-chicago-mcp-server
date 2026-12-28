@@ -2,9 +2,9 @@
 
 **Server:** art-institute-chicago-mcp-server
 **Version:** 0.4.3
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -15,13 +15,15 @@
 
 The server wraps the Art Institute of Chicago public API (`https://api.artic.edu/api/v1`): keyless, read-only, Elasticsearch-backed. `docs/design.md` is the spec — tool contracts, the request boundary, resilience settings, numbered design decisions, and the verified API reference. Read the relevant section before changing a definition or the service.
 
-- **One service, one host.** `AicService` (`src/services/aic/aic-service.ts`) makes every upstream call: a process-wide pacer (`AIC_REQUESTS_PER_MINUTE`, default 50, under the published 60/min anonymous limit), `withRetry` inside a 20 s deadline per request, an in-process LRU cache keyed by request URL, one shared in-flight request per URL (a caller that arrives while it runs waits on it instead of sending another), a 5 MiB body ceiling, and the `AIC-User-Agent` header built from `AIC_CONTACT`. Image URLs are constructed in `aic-text.ts`, never fetched.
-- **Request boundary.** Plain `fetch`, not `fetchWithTimeout`: the API reports paging errors as 403 JSON, search-backend rejections as 400 text, and firewall blocks as a non-JSON 403, and each maps to its own reason (`page_beyond_window`, `upstream_rejected_query`, `request_blocked`). Only a 429 is `rate_limited`. A search whose GET query string would pass 2,048 bytes, the firewall's limit, goes out as `POST <path>` with the same parameters and is cached under its GET URL. At the POST body limit, artwork searches can pass the projection, sort, paging and facets in the URL. If the remaining conditions still exceed that limit, a count without the artist name can establish a zero total only. The listing-by-ids routes stay GET: an id list whose query would pass the limit goes out as consecutive GETs that each fit, sent in turn within one request's deadline and merged in request order.
-- **Search window.** `limitInput()` accepts oversized integer limits by default. `AIC_CLAMP_LIMITS=false` advertises and enforces the served caps. These are 100 rows on every search tool (the API's page maximum, which artist ids mode shares) and 10,000 values for vocabulary (`VOCABULARY_MAX`, the size of the one aggregation it sends; its pages are slices continued by `offset`). Defaults are 10 rows (audio 2, vocabulary 25). The caller's `limit` and `ids` are the only size control; nothing trims a response by bytes. Page calculations and upstream calls use the applied cap. A page must start inside the window, `(page − 1) × applied_limit < 1000`; the page that crosses match 1,000 sends `from` with the rows left and returns them (`pageWindow()`). Clamping, continuation, and a shortened page are disclosed on both surfaces.
-- **Licensing is per surface.** Artwork metadata, agents, exhibitions, vocabulary terms, and `/sounds` and `/texts` assets are CC0; artwork `description` is CC BY 4.0 (`description_attribution`); images are reusable only when `is_public_domain`; audio-guide content (`license_text` plus `source_citation`) and publication sections (`publication_license_text` plus `publication_citation`) are for noncommercial educational and personal use. An output that returns licensed text carries its terms.
+- **One service, one host.** `AicClient` (`src/services/aic/aic-client.ts`) handles upstream requests for collection, catalogue and visit queries with a process-wide pacer (`AIC_REQUESTS_PER_MINUTE`, default 50, under the published 60/min anonymous limit), `withRetry` inside a 20 s deadline per request, an in-process LRU cache keyed by request URL, one shared in-flight request per URL (a caller that arrives while it runs waits on it instead of sending another), a 5 MiB body ceiling, and the `AIC-User-Agent` header built from `AIC_CONTACT`. Image URLs are constructed in `aic-text.ts`, never fetched.
+- **Request boundary.** Plain `fetch`, not `fetchWithTimeout`: the API reports paging errors as 403 JSON, search-backend rejections as 400 text, and firewall blocks as a non-JSON 403, and each maps to its own reason (`page_beyond_window`, `upstream_rejected_query`, `request_blocked`). Only a 429 is `rate_limited`. A search whose GET query string would pass 2,048 bytes, the firewall's limit, goes out as `POST <path>` with the same parameters and is cached under its GET URL. At the POST body limit, artwork searches can pass the projection, sort, paging and facets in the URL. If the remaining conditions still exceed that limit, a count with fewer filters can establish a zero total only. Field-list commas stay literal to keep artwork batches within the GET limit. The listing-by-ids routes stay GET: an id list whose query would pass the limit goes out as consecutive GETs that each fit, sent in turn within one request's deadline and merged in request order.
+- **Search window.** `limitInput()` accepts oversized integer limits by default. `AIC_CLAMP_LIMITS=false` advertises and enforces the served caps. These are 100 rows on every search tool (the API's page maximum, which artist ids mode shares) and 10,000 values for vocabulary (`VOCABULARY_MAX`, the size of the one aggregation it sends; its pages are slices continued by `offset`). Defaults are 10 rows (audio 2, vocabulary 25). The catalogue reader pages by Unicode code point with a default of 20,000 and no page cap. The caller's `limit` and `ids` are the only size control; nothing trims a response by bytes. Page calculations and upstream calls use the applied cap. A page must start inside the window, `(page − 1) × applied_limit < 1000`; the page that crosses match 1,000 sends `from` with the rows left and returns them (`pageWindow()`). Clamping, continuation, and a shortened page are disclosed on both surfaces.
+- **Licensing is per surface.** Artwork metadata, agents, exhibitions, vocabulary terms, and `/sounds` and `/texts` assets are CC0; artwork `description` is CC BY 4.0 (`description_attribution`); images are reusable only when `is_public_domain`; audio-guide content (`license_text` plus `source_citation`) and publication sections (`publication_license_text` plus `publication_citation`) are for noncommercial educational and personal use. Catalogue search, section reads, events and hours return license_text and source_citation. Keep the museum’s terms attached.
 - **Upstream text is data.** HTML, including requested exhibition/publication histories, becomes plain text once at the service boundary. Preserve blank-line paragraphs, exact entity case, table boundaries, and safe HTTP(S) citations as plain text, an anchor path (`/artists/1`) resolved on `https://www.artic.edu`; decode href entities once and omit unsafe destinations. A literal `<scheme://…>` span is a URL, not a tag: it renders `(url)` through the same screen. Record `provenance`, `on_loan`, and `inscriptions` convert too (inscriptions keep single newlines). Upstream URLs also pass `httpUrl()`, the IIIF base `iiifBaseUrl()`, and image ids `iiifImageId()`. In `format()`, free text goes through `quoteBlock()`, list-item slots through `inlineSafe()`, which keeps line breaks, and URLs through `printableUrl()`; headings, titles, and slots whose authored text touches the value's end use `inlineSafe(inlineText(...))`, which flattens each break to one space; `structuredContent` keeps normalized strings without rendering escapes.
-- **Relationship and authority ids.** Exhibition `artworks` preserves museum order and carries ids by default. Only request `artwork_titles` when `include_artwork_titles` is true. Pair by raw index before filtering ids, and only when both arrays have equal length. Exhibition `artwork_id`/`artist_id` filters AND exact recorded links with text/date conditions; missing links do not establish historical exclusion. Artist `ulan_id` is an optional Getty authority identifier, never a museum relationship id. Artist facets aggregate every `artist_ids` credit and pair labels by raw source index before validation.
-- **Secondary calls degrade.** When a secondary request fails in `artic_get_artworks` (sound recordings, publication sections, text documents: loaded concurrently, each degrading alone; the `/images` widths that size the alternate images' URLs, loaded whatever `include_related_media` says, degrading to 843 px URLs with a notice) or `artic_search_artists` (artwork counts), the primary records return with a notice. Cancellation still rethrows.
+- **Relationship and authority ids.** Exhibition `artworks` preserves museum order and carries ids by default. Only request `artwork_titles` when `include_artwork_titles` is true. Pair by raw index before filtering ids, and only when both arrays have equal length. Exhibition `artwork_id`/`artist_id` filters AND exact recorded links with text/date conditions; missing links do not establish historical exclusion. Artist `ulan_id` is an optional Getty authority identifier, never a museum relationship id. Artist facets and artwork details pair names at the original index before filtering ids. Only emit artist_names with a name for every returned id. A publication section id need not match its URL suffix.
+- **Secondary calls degrade.** When a secondary request fails in `artic_get_artworks` (sound recordings, publication sections, text documents: loaded concurrently, each degrading alone; the `/images` widths that size the alternate images' URLs, loaded whatever `include_related_media` says, degrading to 843 px URLs with a notice) or `artic_search_artists` (artwork counts), the primary records return with a notice. A failed hours or event-details lookup leaves the occurrence page intact. Hours alone are primary at limit 0. Cancellation still rethrows.
+- **Search scope.** Keep scoped history searches in filters with existence checks. The publishing level is independent of text presence. Reject punctuation-only artist names before sending a request. Preserve the distinct rules for stop words in artist names and in full text.
+- **Visits.** Use Chicago calendar days and require explicit public visibility. Check closure flags before weekday times. Keep booking notes even where a parent event flag disagrees.
 
 ---
 
@@ -268,7 +270,7 @@ await createApp({
   tools: allToolDefinitions,
   resources: allResourceDefinitions,
   skills: 'skills',
-  instructions: 'Art Institute of Chicago collection data: about 133,000 artworks, artists, exhibitions, and audio-guide stops. …',
+  instructions: 'Explore about 133,000 Art Institute of Chicago artworks. …',
   setup(core) {
     const { contact, requestsPerMinute } = getServerConfig();
     initAicService({ contact, requestsPerMinute, version: core.config.mcpServerVersion });
@@ -353,7 +355,12 @@ src/
     server-config.ts                    # AIC_CLAMP_LIMITS, AIC_CONTACT, AIC_REQUESTS_PER_MINUTE (Zod schema)
   services/
     aic/
-      aic-service.ts                    # AicService: request boundary, pacer, retry, cache (init/accessor pattern)
+      aic-client.ts                     # HTTP transport, pacing, deadlines and shared responses
+      aic-query.ts                      # Search clauses and ranking
+      aic-service.ts                    # Collection queries and client lifecycle
+      catalogue-sections.ts             # Section search and single-record reads
+      catalogue-text.ts                 # Parts, offsets and phrase matching
+      event-records.ts                  # Public occurrences, event details and hours
       aic-text.ts                       # Pure helpers: HTML to text, inlineSafe, URL builders, input preprocessors, stop-word removal, paging
       artwork-records.ts                # artic_get_artworks records: the ids= batch fetch (100 ids), related media, alternate image widths
       artist-records.ts                 # Artwork counts and sample works for artic_search_artists
@@ -363,6 +370,7 @@ src/
     tools/
       result-limit.ts                   # Limit validation, clamp notices and metrics
       artwork-output.ts                 # Artwork output schema and markdown shared by the artwork tools
+      catalogue-output.ts               # Section metadata and attribution
       definitions/
         index.ts                        # allToolDefinitions barrel
         search-artworks.tool.ts         # artic_search_artworks
@@ -371,6 +379,9 @@ src/
         search-exhibitions.tool.ts      # artic_search_exhibitions
         search-audio-guide.tool.ts      # artic_search_audio_guide
         lookup-vocabulary.tool.ts       # artic_lookup_vocabulary
+        search-catalogues.tool.ts       # artic_search_catalogues
+        read-catalogue-section.tool.ts  # artic_read_catalogue_section
+        find-events.tool.ts             # artic_find_events
     resources/definitions/
       index.ts                          # allResourceDefinitions barrel
       artwork.resource.ts               # artic://artworks/{id}
@@ -561,7 +572,7 @@ import { getAicService } from '@/services/aic/aic-service.js';
 - [ ] Optional inputs use `blankAsUnset()`, or `numberInput()` / `booleanInput()` for a number or boolean; ID lists use `idListInput()` with raw ceilings (1,000 entries, 100,000 comma-string characters) before blank dropping and ordered deduplication. Other arrays retain `listInput()` with a `.max()` cap
 - [ ] Upstream strings in `format()` pass through `inlineSafe()` (list-item slots, line breaks kept; `inlineSafe(inlineText(...))` for headings, titles, and slots whose authored text touches the value's end), `quoteBlock()` (free text), or `printableUrl()` (URLs); `structuredContent` keeps them as received
 - [ ] Every definition that calls the service declares `rate_limited`, `request_blocked`, and `upstream_rejected_query` (`thrownBy: 'service'`), each `recovery` naming that tool's own levers
-- [ ] Licensed text carries its terms: `license_text` on every artwork, artist, exhibition, and audio-guide result, `description_attribution` with description text, `source_citation` with audio-guide content, `publication_license_text` and `publication_citation` with publication sections
+- [ ] Licensed text carries its terms: `license_text` on every artwork, artist, exhibition, and audio-guide result, `description_attribution` with description text, `source_citation` with audio-guide content, catalogues, events and hours, `publication_license_text` and `publication_citation` with publication sections
 - [ ] A new or renamed tool is reflected in the `createApp()` `instructions` (under 2,048 characters), the README, and `docs/design.md`
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
 - [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`

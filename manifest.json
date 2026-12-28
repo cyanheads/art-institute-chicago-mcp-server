@@ -3,7 +3,7 @@
   "name": "art-institute-chicago-mcp-server",
   "display_name": "art-institute-chicago-mcp-server",
   "version": "0.4.3",
-  "description": "Search the Art Institute of Chicago collection: artworks, artists, exhibitions, and audio guides.",
+  "description": "Search Art Institute of Chicago artworks, artists, exhibitions, audio, catalogues, events and hours.",
   "author": { "name": "cyanheads" },
   "repository": {
     "type": "git",

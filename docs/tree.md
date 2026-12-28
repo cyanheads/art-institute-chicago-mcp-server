@@ -1,6 +1,6 @@
 # art-institute-chicago-mcp-server - Directory Structure
 
-Generated on: 2026-12-14 23:12:45
+Generated on: 2026-12-28 16:41:23
 
 ```text
 art-institute-chicago-mcp-server/
@@ -135,7 +135,6 @@ art-institute-chicago-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -151,21 +150,30 @@ art-institute-chicago-mcp-server/
 │   │   │       └── index.ts
 │   │   └── tools/
 │   │       ├── definitions/
+│   │       │   ├── find-events.tool.ts
 │   │       │   ├── get-artworks.tool.ts
 │   │       │   ├── index.ts
 │   │       │   ├── lookup-vocabulary.tool.ts
+│   │       │   ├── read-catalogue-section.tool.ts
 │   │       │   ├── search-artists.tool.ts
 │   │       │   ├── search-artworks.tool.ts
 │   │       │   ├── search-audio-guide.tool.ts
+│   │       │   ├── search-catalogues.tool.ts
 │   │       │   └── search-exhibitions.tool.ts
 │   │       ├── artwork-output.ts
+│   │       ├── catalogue-output.ts
 │   │       └── result-limit.ts
 │   ├── services/
 │   │   └── aic/
+│   │       ├── aic-client.ts
+│   │       ├── aic-query.ts
 │   │       ├── aic-service.ts
 │   │       ├── aic-text.ts
 │   │       ├── artist-records.ts
 │   │       ├── artwork-records.ts
+│   │       ├── catalogue-sections.ts
+│   │       ├── catalogue-text.ts
+│   │       ├── event-records.ts
 │   │       ├── response-cache.ts
 │   │       └── types.ts
 │   └── index.ts
@@ -189,16 +197,20 @@ art-institute-chicago-mcp-server/
 │   │   ├── aic-service.test.ts
 │   │   ├── aic-text.test.ts
 │   │   ├── artwork-records.test.ts
+│   │   ├── event-records.test.ts
 │   │   └── response-cache.test.ts
 │   ├── smoke/
 │   │   └── usage-reporting.test.ts
 │   └── tools/
+│       ├── find-events.tool.test.ts
 │       ├── get-artworks.tool.test.ts
 │       ├── limits.tool.test.ts
 │       ├── lookup-vocabulary.tool.test.ts
+│       ├── read-catalogue-section.tool.test.ts
 │       ├── search-artists.tool.test.ts
 │       ├── search-artworks.tool.test.ts
 │       ├── search-audio-guide.tool.test.ts
+│       ├── search-catalogues.tool.test.ts
 │       ├── search-exhibitions.tool.test.ts
 │       └── search-guidance.test.ts
 ├── .dockerignore

@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/claude-code-plugin-manifest.json",
   "name": "art-institute-chicago-mcp-server",
   "version": "0.4.3",
-  "description": "Search the Art Institute of Chicago collection: artworks, artists, exhibitions, and audio guides.",
+  "description": "Search Art Institute of Chicago artworks, artists, exhibitions, audio, catalogues, events and hours.",
   "author": {
     "name": "cyanheads",
     "email": "casey@caseyjhand.com",
