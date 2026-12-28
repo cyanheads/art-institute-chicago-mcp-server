@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-28
+
+Search and read scholarly catalogues, trace artwork histories and plan a museum visit with public events and weekly hours.
+
 ## [0.4.3](changelog/0.4.x/0.4.3.md) — 2026-12-25
 
 Artwork searches distinguish Pond and Pond from Clayton Pond while still finding Currier & Ives by typing Currier and Ives.

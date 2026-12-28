@@ -1,6 +1,6 @@
 {
   "name": "art-institute-chicago-mcp-server",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "description": "Search Art Institute of Chicago artworks, artists, exhibitions, audio, catalogues, events and hours.",
   "author": {
     "name": "cyanheads",

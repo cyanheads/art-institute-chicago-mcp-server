@@ -1,6 +1,6 @@
 {
   "name": "@cyanheads/art-institute-chicago-mcp-server",
-  "version": "0.4.3",
+  "version": "0.5.0",
   "mcpName": "io.github.cyanheads/art-institute-chicago-mcp-server",
   "description": "Search Art Institute of Chicago artworks, artists, exhibitions, audio, catalogues, events and hours via MCP. STDIO or Streamable HTTP.",
   "author": "Casey Hand <casey@caseyjhand.com> (https://caseyjhand.com)",
