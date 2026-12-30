@@ -19,13 +19,22 @@ import {
   SEARCH_WINDOW,
   windowNotices,
 } from '@/services/aic/aic-text.js';
-import { loadEventRecords, loadHours } from '@/services/aic/event-records.js';
+import {
+  EVENT_AUDIENCES,
+  EVENT_TYPES,
+  type EventAudience,
+  type EventType,
+  loadEventRecords,
+  loadHours,
+} from '@/services/aic/event-records.js';
 import { titleText, yesNo } from '../artwork-output.js';
 import { clampNotice, limitInput } from '../result-limit.js';
 
 const SOURCE_CITATION =
   'Events and hours © Art Institute of Chicago and third parties, https://www.artic.edu/terms';
 const HOURS_NOTICE = 'Hours describe the current week only. Holidays and later dates may differ.';
+const REPEATED_DESCRIPTION_NOTICE =
+  'Repeated program descriptions are given once per page, on the first row of each event_id.';
 
 const occurrence = z.object({
   id: z.string().describe('Identifier of this individual occurrence.'),
@@ -34,7 +43,24 @@ const occurrence = z.object({
   start_at: z.string().describe('Start time with UTC offset.'),
   end_at: z.string().optional().describe('End time with UTC offset, when recorded.'),
   location: z.string().optional().describe('Venue or meeting point when recorded.'),
-  description: z.string().optional().describe('Program description in plain text.'),
+  description: z
+    .string()
+    .optional()
+    .describe(
+      'Program description in plain text. Given on the first row of each event_id on this page; later rows omit it when it is the same.',
+    ),
+  audiences: z
+    .array(z.enum(EVENT_AUDIENCES))
+    .optional()
+    .describe(
+      'Intended audiences for the event, primary first, when known. Absent when none are mapped or event details could not be loaded.',
+    ),
+  event_types: z
+    .array(z.enum(EVENT_TYPES))
+    .optional()
+    .describe(
+      'Program formats for the event, primary first, when known. Absent when none are mapped or event details could not be loaded.',
+    ),
   is_ticketed: z.boolean().optional().describe('Whether this occurrence is ticketed, when known.'),
   button_caption: z
     .string()
@@ -75,6 +101,8 @@ function occurrenceLines(event: z.infer<typeof occurrence>) {
   ];
   if (event.end_at) lines.push(`- **Ends:** ${inlineSafe(event.end_at)}`);
   if (event.location) lines.push(`- **Location:** ${inlineSafe(event.location)}`);
+  if (event.audiences?.length) lines.push(`- **Audiences:** ${event.audiences.join(', ')}`);
+  if (event.event_types?.length) lines.push(`- **Event types:** ${event.event_types.join(', ')}`);
   if (event.is_ticketed !== undefined) lines.push(`- **Ticketed:** ${yesNo(event.is_ticketed)}`);
   if (event.is_member_exclusive !== undefined)
     lines.push(`- **Members only:** ${yesNo(event.is_member_exclusive)}`);
@@ -105,15 +133,48 @@ function hoursLine(entry: z.infer<typeof day>) {
   return parts.join(' · ');
 }
 
+function zeroMatchNotice(
+  audience: EventAudience | undefined,
+  eventType: EventType | undefined,
+  hasQueryTerms: boolean,
+): string {
+  const active: string[] = [];
+  const names: string[] = [];
+  if (audience) {
+    active.push(`audience "${audience}"`);
+    names.push('audience');
+  }
+  if (eventType) {
+    active.push(`event_type "${eventType}"`);
+    names.push('event_type');
+  }
+  if (active.length > 0) {
+    const scope = hasQueryTerms ? `query with ${active.join(' and ')}` : active.join(' and ');
+    const change = `remove or change ${names.join(' or ')}`;
+    return hasQueryTerms
+      ? `No occurrences matched ${scope}. Try fewer words, ${change}, or widen the dates.`
+      : `No occurrences matched ${scope}. Remove or change ${names.join(' or ')}, or widen the dates.`;
+  }
+  return hasQueryTerms
+    ? 'No occurrences matched. Try fewer words or widen the dates.'
+    : 'No public occurrences are published for these dates. Try a wider range or check again later.';
+}
+
 /** Upcoming occurrences plus hours, or only hours with limit zero. */
 export const findEvents = tool('artic_find_events', {
   title: 'Find events and opening hours',
   description:
-    'Find public Art Institute of Chicago events from today onward and check current museum hours. Searches individual start dates, soonest first. Repeated events count once per occurrence. For a family visit try query family. Check booking notes alongside event flags, which can disagree. Set limit to 0 for hours alone. For exhibition runs use artic_search_exhibitions. Retain copyright notices and cite the Art Institute of Chicago for noncommercial educational and personal use.',
+    'Find public Art Institute of Chicago events from today onward and check current museum hours. Searches individual start dates, soonest first. Repeated events count once per occurrence. For a family visit use audience "families", or filter by event_type such as talk, tour, or class. Check booking notes alongside event flags, which can disagree. Set limit to 0 for hours alone. For exhibition runs use artic_search_exhibitions. Retain copyright notices and cite the Art Institute of Chicago for noncommercial educational and personal use.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: z.object({
     query: blankAsUnset(z.string().trim().max(200).optional()).describe(
-      'Event text, such as family or lecture. All terms must match by default. With other terms, ignores common words such as the and of and punctuation standing alone such as & outside quotes. Needs a word or number; * alone matches every event in the date range.',
+      'Event text, such as lecture or Monet. All terms must match by default. With other terms, ignores common words such as the and of and punctuation standing alone such as & outside quotes. Needs a word or number; * alone matches every event in the date range.',
+    ),
+    audience: blankAsUnset(z.enum(EVENT_AUDIENCES).optional()).describe(
+      'Filter by intended museum audience (matches primary or alternate audiences): families, members, general_public, teens, researchers, educators, or luminary. Combined with event_type, query, and dates using AND.',
+    ),
+    event_type: blankAsUnset(z.enum(EVENT_TYPES).optional()).describe(
+      'Filter by museum program format (matches primary or alternate event types): class, screening, special_event, talk, or tour. Combined with audience, query, and dates using AND.',
     ),
     date_from: calendarDate.describe(
       'First start date in Chicago, YYYY-MM-DD, inclusive. Omitted and earlier dates both mean today.',
@@ -130,7 +191,11 @@ export const findEvents = tool('artic_find_events', {
   }),
   output: z.object({
     occurrences: z
-      .array(occurrence.describe('One public occurrence with any recorded booking conditions.'))
+      .array(
+        occurrence.describe(
+          'One public occurrence with any recorded booking conditions, audiences, and event types.',
+        ),
+      )
       .optional()
       .describe(
         'Individual start dates ordered by start time, then occurrence ID. Absent for hours alone.',
@@ -185,7 +250,7 @@ export const findEvents = tool('artic_find_events', {
       retryable: false,
       severity: 'notice',
       recovery:
-        'Use a word or number such as family in query, or omit query to list every event in the date range.',
+        'Use a word or number such as lecture in query, or omit query and filter with audience, event_type, or dates.',
     },
     {
       reason: 'invalid_date_range',
@@ -203,7 +268,7 @@ export const findEvents = tool('artic_find_events', {
       retryable: false,
       severity: 'notice',
       recovery:
-        'Narrow artic_find_events with query, date_from or date_to and start again at page 1.',
+        'Narrow artic_find_events with query, audience, event_type, date_from or date_to and start again at page 1.',
     },
     {
       reason: 'rate_limited',
@@ -229,7 +294,7 @@ export const findEvents = tool('artic_find_events', {
       retryable: false,
       thrownBy: 'service',
       recovery:
-        'Retry artic_find_events with fewer query words or without date filters. For hours alone use limit 0.',
+        'Retry artic_find_events with fewer query words or without audience, event_type, or date filters. For hours alone use limit 0.',
     },
   ],
   async handler(input, ctx) {
@@ -248,7 +313,7 @@ export const findEvents = tool('artic_find_events', {
     if (kind === 'no_terms')
       throw ctx.fail(
         'query_without_terms',
-        'query has no searchable term. Try a word such as family.',
+        'query has no searchable term. Try a word such as lecture, or filter with audience or event_type.',
       );
     const limit = Math.min(input.limit, PAGE_MAX);
     const { firstMatch, position } = pageWindow(input.page, limit);
@@ -272,11 +337,7 @@ export const findEvents = tool('artic_find_events', {
       if (input.date_from && input.date_from < today)
         notices.push(`The calendar starts today (${today} in Chicago).`);
       if (total === 0)
-        notices.push(
-          kind === 'terms'
-            ? 'No occurrences matched. Try fewer words or widen the dates.'
-            : 'No public occurrences are published for these dates. Try a wider range or check again later.',
-        );
+        notices.push(zeroMatchNotice(input.audience, input.event_type, kind === 'terms'));
       else if (!shown)
         notices.push(
           `Page ${input.page} is past the last match (${total} total). Request a lower page.`,
@@ -285,6 +346,7 @@ export const findEvents = tool('artic_find_events', {
         notices.push(`More matches: call again with page ${paging.next_page}.`);
       else notices.push(...windowNotices(total, input.page, limit));
     }
+    if (result.omittedRepeatedDescriptions) notices.push(REPEATED_DESCRIPTION_NOTICE);
     notices.push(...result.notices);
     if (hours) notices.push(HOURS_NOTICE);
     ctx.enrich.total(total);

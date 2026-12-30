@@ -31,6 +31,7 @@ import { markdownHtml, markdownText } from '../fixtures/markdown.js';
 
 const SEARCH = '/api/v1/event-occurrences/search';
 const EVENTS = '/api/v1/events';
+const EVENTS_SEARCH = '/api/v1/events/search';
 const HOURS = '/api/v1/hours';
 const license = 'Noncommercial educational and personal use. Retain [all] *notices*.';
 const citation =
@@ -72,8 +73,15 @@ const flags = byIdsResponder((id) => ({
   is_registration_required: id !== 6631,
 }));
 
-function serve(search: Responder, parents = flags, weekly = schedule) {
-  return installAicService(routedFetch({ [SEARCH]: search, [EVENTS]: parents, [HOURS]: weekly }));
+function serve(search: Responder, parents = flags, weekly = schedule, eventSearch?: Responder) {
+  return installAicService(
+    routedFetch({
+      [SEARCH]: search,
+      [EVENTS]: parents,
+      [HOURS]: weekly,
+      ...(eventSearch ? { [EVENTS_SEARCH]: eventSearch } : {}),
+    }),
+  );
 }
 const run = (input: Record<string, unknown> = {}) => runToolContract(findEvents, input);
 function checkLicense(result: ToolRun) {
@@ -122,6 +130,7 @@ describe('Chicago occurrence search', () => {
         'id,event_id,title,start_at,end_at,is_private,is_ticketed,location,description,button_url,button_caption,is_sales_button_hidden',
       page: 1,
       limit: 10,
+      preference: 'aic',
       sort: [{ start_at: 'asc' }, { id: 'asc' }],
       query: {
         bool: {
@@ -312,6 +321,21 @@ describe('Chicago occurrence search', () => {
     expect(clamped.structuredContent).toMatchObject({ shown: 100, cap: 100, totalCount: 1001 });
     checkNotice(clamped, 'Applied limit 100');
   });
+
+  it('clamps an earlier date_from to Chicago today and omits lt for 9999-12-31', async () => {
+    const fetch = serve(page([row(1)]));
+    const result = await run({ date_from: '2026-11-01', date_to: '9999-12-31' });
+    checkLicense(result);
+    checkNotice(result, 'The calendar starts today (2026-12-28 in Chicago).');
+    expect(searchCallOf(fetch).body.query).toEqual({
+      bool: {
+        filter: [
+          { term: { is_private: false } },
+          { range: { start_at: { gte: '2026-12-28', time_zone: 'America/Chicago' } } },
+        ],
+      },
+    });
+  });
 });
 
 describe('current hours', () => {
@@ -475,3 +499,433 @@ describe('validation and failure surfaces', () => {
 function rowOutput(id: number) {
   return { id: String(id), event_id: id, start_at: '2027-01-14T18:00:00-06:00' };
 }
+
+describe('audience and event_type filters and labels (#80)', () => {
+  it('advertises audience and event_type enums and updated guidance across schemas and errors', () => {
+    const inputSchema = z.toJSONSchema(findEvents.input, { io: 'input' });
+    expect(inputSchema).toMatchObject({
+      properties: {
+        audience: {
+          enum: [
+            'families',
+            'members',
+            'general_public',
+            'teens',
+            'researchers',
+            'educators',
+            'luminary',
+          ],
+        },
+        event_type: {
+          enum: ['class', 'screening', 'special_event', 'talk', 'tour'],
+        },
+      },
+    });
+    const queryDesc =
+      (inputSchema.properties as Record<string, { description?: string }>).query?.description ?? '';
+    expect(findEvents.description).toContain('audience');
+    expect(findEvents.description).toContain('families');
+    expect(findEvents.description).not.toContain('query family');
+    expect(queryDesc).not.toContain('family');
+
+    const errorMap = new Map((findEvents.errors ?? []).map((entry) => [entry.reason, entry]));
+    expect(errorMap.get('query_without_terms')?.recovery).not.toContain('family');
+    expect(errorMap.get('page_beyond_window')?.recovery).toContain('audience');
+    expect(errorMap.get('page_beyond_window')?.recovery).toContain('event_type');
+    expect(errorMap.get('upstream_rejected_query')?.recovery).toContain('audience');
+    expect(errorMap.get('upstream_rejected_query')?.recovery).toContain('event_type');
+  });
+
+  it.each([
+    [{ audience: 'kids' }],
+    [{ event_type: 'concert' }],
+    [{ audience: 'FAMILIES' }],
+    [{ event_type: 'CLASS' }],
+    [{ audience: 'kids', limit: 0 }],
+    [{ event_type: 'concert', limit: 0 }],
+  ])('rejects invalid filter input %o before I/O', async (input) => {
+    const fetch = serve(page([]), flags, schedule, page([]));
+    const result = await run(input);
+    expect(fetch).not.toHaveBeenCalled();
+    expect(errorOf(result).data.reason).toBe('invalid_arguments');
+  });
+
+  it('fetches hours alone at limit 0 when valid audience and event_type filters are passed', async () => {
+    const fetch = serve(page([]), flags, schedule, page([]));
+    const result = await run({ audience: 'families', event_type: 'class', limit: 0 });
+    checkLicense(result);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([HOURS]);
+    expect(result.structuredContent).not.toHaveProperty('occurrences');
+  });
+
+  it('treats blank audience and event_type strings as unset and skips /events/search', async () => {
+    const fetch = serve(page([row(1)]));
+    const result = await run({ audience: '   ', event_type: '' });
+    checkLicense(result);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([SEARCH, EVENTS, HOURS]);
+  });
+
+  it('filters by audience and event_type, reuses /events/search rows, skips /events?ids=, and renders labels on both surfaces', async () => {
+    const familyEvents = page([
+      {
+        id: 6570,
+        event_type_id: 1,
+        alt_event_type_ids: [],
+        audience_id: 3,
+        alt_audience_ids: [1, 4],
+        is_registration_required: false,
+        is_member_exclusive: false,
+        is_free: true,
+      },
+      {
+        id: 6646,
+        event_type_id: 1,
+        alt_event_type_ids: [4, 1, 42],
+        audience_id: 1,
+        alt_audience_ids: [3, 7],
+        is_registration_required: false,
+        is_member_exclusive: false,
+        is_free: true,
+      },
+    ]);
+    const occurrences = page([
+      { ...row(100), event_id: 6570, title: 'Holiday Art Making: Cocoa and Crafts' },
+      { ...row(101), event_id: 6646, title: "The Artist's Studio: Pattern Portals" },
+    ]);
+    const fetch = serve(occurrences, flags, schedule, familyEvents);
+    const result = await run({
+      audience: 'families',
+      event_type: 'class',
+      query: 'studio',
+      date_from: '2027-01-01',
+      date_to: '2027-01-31',
+    });
+    checkLicense(result);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      EVENTS_SEARCH,
+      SEARCH,
+      HOURS,
+    ]);
+    expect(searchCallOf(fetch, 1).body.query).toEqual({
+      bool: {
+        must: [{ simple_query_string: { query: 'studio', default_operator: 'and' } }],
+        filter: [
+          { term: { is_private: false } },
+          {
+            range: {
+              start_at: { gte: '2027-01-01', lt: '2027-02-01', time_zone: 'America/Chicago' },
+            },
+          },
+          { terms: { event_id: [6570, 6646] } },
+        ],
+      },
+    });
+    expect(result.structuredContent).toMatchObject({
+      totalCount: 2,
+      shown: 2,
+      occurrences: [
+        {
+          id: '100',
+          event_id: 6570,
+          audiences: ['general_public', 'families', 'teens'],
+          event_types: ['class'],
+          is_free: true,
+          is_member_exclusive: false,
+          is_registration_required: false,
+        },
+        {
+          id: '101',
+          event_id: 6646,
+          audiences: ['families', 'general_public'],
+          event_types: ['class', 'special_event'],
+          is_free: true,
+          is_member_exclusive: false,
+          is_registration_required: false,
+        },
+      ],
+    });
+    const rendered = markdownText(textOf(result));
+    expect(rendered).toContain('Audiences: general_public, families, teens');
+    expect(rendered).toContain('Audiences: families, general_public');
+    expect(rendered).toContain('Event types: class, special_event');
+  });
+
+  it('returns audiences and event_types on unfiltered searches and omits unmapped or degraded values', async () => {
+    const parentDetails = byIdsResponder((id) =>
+      id === 1
+        ? {
+            id,
+            is_free: true,
+            is_member_exclusive: false,
+            is_registration_required: false,
+            audience_id: 8,
+            alt_audience_ids: [2, 8],
+            event_type_id: 4,
+            alt_event_type_ids: [5],
+          }
+        : {
+            id,
+            is_free: true,
+            is_member_exclusive: false,
+            is_registration_required: false,
+            audience_id: 7,
+            alt_audience_ids: [42],
+            event_type_id: 0,
+            alt_event_type_ids: [2],
+          },
+    );
+    serve(page([row(1), row(2)]), parentDetails);
+    const result = await run();
+    checkLicense(result);
+    const [first, second] = structuredOf<{ occurrences: Record<string, unknown>[] }>(
+      result,
+    ).occurrences;
+    expect(first).toMatchObject({
+      audiences: ['luminary', 'members'],
+      event_types: ['special_event', 'talk'],
+    });
+    expect(second).not.toHaveProperty('audiences');
+    expect(second).not.toHaveProperty('event_types');
+    const rendered = markdownText(textOf(result));
+    expect(rendered).toContain('Audiences: luminary, members');
+    expect(rendered).toContain('Event types: special_event, talk');
+
+    serve(page([row(1)]), jsonResponder({}, 503));
+    const degraded = await run();
+    checkLicense(degraded);
+    const [only] = structuredOf<{ occurrences: Record<string, unknown>[] }>(degraded).occurrences;
+    expect(only).not.toHaveProperty('audiences');
+    expect(only).not.toHaveProperty('event_types');
+    expect(markdownText(textOf(degraded))).not.toContain('Audiences:');
+    expect(markdownText(textOf(degraded))).not.toContain('Event types:');
+    checkNotice(degraded, 'Event details could not be loaded');
+  });
+
+  it('short-circuits /event-occurrences/search on 0 matched events and emits filter-specific zero-hit notices without claiming none are published', async () => {
+    const fetch = serve(page([row(1)]), flags, schedule, page([]));
+    const byAudience = await run({ audience: 'researchers' });
+    checkLicense(byAudience);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([EVENTS_SEARCH, HOURS]);
+    expect(byAudience.structuredContent).toMatchObject({
+      totalCount: 0,
+      shown: 0,
+      occurrences: [],
+      has_more: false,
+    });
+    expect(byAudience.structuredContent).toHaveProperty('hours');
+    checkNotice(byAudience, 'audience "researchers"');
+    expect(structuredOf<{ notice: string }>(byAudience).notice).not.toContain('published');
+
+    const byType = await run({ event_type: 'screening' });
+    checkNotice(byType, 'event_type "screening"');
+    expect(structuredOf<{ notice: string }>(byType).notice).not.toContain('published');
+
+    const byBoth = await run({ audience: 'families', event_type: 'screening' });
+    checkNotice(byBoth, 'audience "families"');
+    checkNotice(byBoth, 'event_type "screening"');
+    expect(structuredOf<{ notice: string }>(byBoth).notice).not.toContain('published');
+
+    const withStar = await run({ audience: 'researchers', query: '*' });
+    checkNotice(withStar, 'query *');
+    checkNotice(withStar, 'audience "researchers"');
+    expect(structuredOf<{ notice: string }>(withStar).notice).not.toContain('fewer words');
+    expect(structuredOf<{ notice: string }>(withStar).notice).not.toContain('published');
+  });
+
+  it('names query and active filters when events match but no occurrences match query or dates', async () => {
+    const familyEvents = page([
+      {
+        id: 6646,
+        event_type_id: 1,
+        alt_event_type_ids: [],
+        audience_id: 1,
+        alt_audience_ids: [3],
+        is_registration_required: false,
+        is_member_exclusive: false,
+        is_free: true,
+      },
+    ]);
+    const fetch = serve(page([]), flags, schedule, familyEvents);
+    const result = await run({ audience: 'families', query: 'ceramics' });
+    checkLicense(result);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+      EVENTS_SEARCH,
+      SEARCH,
+      HOURS,
+    ]);
+    checkNotice(result, 'audience "families"');
+    checkNotice(result, 'fewer words');
+    expect(structuredOf<{ notice: string }>(result).notice).not.toContain('published');
+  });
+
+  it('skips /events/search and keeps the past-range notice when date_to is before Chicago today', async () => {
+    const fetch = serve(page([]), flags, schedule, page([]));
+    const result = await run({
+      audience: 'families',
+      event_type: 'class',
+      date_to: '2026-11-02',
+    });
+    checkLicense(result);
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([SEARCH, HOURS]);
+    checkNotice(result, 'in the past');
+    expect(structuredOf<{ notice: string }>(result).notice).not.toContain('published');
+    expect(structuredOf<{ notice: string }>(result).notice).not.toContain('audience "families"');
+  });
+
+  it('propagates /events/search upstream failures and fails cleanly above 1,000 matched events', async () => {
+    for (const { responder, reason, code } of UPSTREAM_FAILURES.filter((entry) => entry.reason)) {
+      const fetch = serve(page([row(1)]), flags, schedule, responder);
+      const result = await run({ audience: 'families' });
+      const error = errorOf(result);
+      expect(error.code).toBe(code);
+      expect(error.data.reason).toBe(reason);
+      expect(error.data.recovery?.hint).toContain('artic_find_events');
+      expect(fetch.mock.calls.every(([url]) => new URL(url).pathname === EVENTS_SEARCH)).toBe(true);
+    }
+
+    const fetch = serve(page([row(1)]), flags, schedule, page([{ id: 1, audience_id: 3 }], 1001));
+    const overflow = await run({ audience: 'general_public' });
+    const error = errorOf(overflow);
+    expect(error.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+    expect(error.data.retryable).toBe(false);
+    expect(error.message).toContain('1,000');
+    expect(fetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([EVENTS_SEARCH]);
+  });
+});
+
+describe('repeated program description deduplication (#81)', () => {
+  it('documents per-page description deduplication in the output schema', () => {
+    expect(z.toJSONSchema(findEvents.output)).toMatchObject({
+      properties: {
+        occurrences: {
+          items: {
+            properties: {
+              description: {
+                description:
+                  'Program description in plain text. Given on the first row of each event_id on this page; later rows omit it when it is the same.',
+              },
+            },
+          },
+        },
+      },
+    });
+  });
+
+  it('omits repeated descriptions per event_id on both surfaces, preserves order of notices, and composes with #80 filters', async () => {
+    const familyEvents = page([
+      {
+        id: 6646,
+        event_type_id: 1,
+        alt_event_type_ids: [],
+        audience_id: 1,
+        alt_audience_ids: [3],
+        is_free: true,
+        is_member_exclusive: false,
+      },
+    ]);
+    const occurrences = page(
+      [
+        {
+          ...row(1),
+          event_id: 6646,
+          title: "The Artist's Studio: Pattern Portals",
+          description: '<p>Drop in to make patterns.</p>',
+          button_caption: '<p>Free with admission</p>',
+        },
+        {
+          ...row(2),
+          event_id: 6646,
+          title: "The Artist's Studio: Pattern Portals",
+          description: '<div>Drop in to make   patterns.</div>',
+          button_caption: '<p>Free with admission</p>',
+        },
+        {
+          ...row(3),
+          event_id: 6646,
+          title: "The Artist's Studio: Pattern Portals",
+          description: '<p>Special holiday session.</p>',
+        },
+      ],
+      12,
+    );
+    serve(occurrences, flags, schedule, familyEvents);
+    const result = await run({ audience: 'families', limit: 3 });
+    checkLicense(result);
+    const data = structuredOf<{ occurrences: Record<string, unknown>[]; notice: string }>(result);
+    expect(data.occurrences).toMatchObject([
+      {
+        id: '1',
+        event_id: 6646,
+        description: 'Drop in to make patterns.',
+        audiences: ['families', 'general_public'],
+        event_types: ['class'],
+        button_caption: 'Free with admission',
+      },
+      {
+        id: '2',
+        event_id: 6646,
+        audiences: ['families', 'general_public'],
+        event_types: ['class'],
+        button_caption: 'Free with admission',
+      },
+      {
+        id: '3',
+        event_id: 6646,
+        description: 'Special holiday session.',
+        audiences: ['families', 'general_public'],
+        event_types: ['class'],
+      },
+    ]);
+    expect(data.occurrences[1]).not.toHaveProperty('description');
+
+    const text = textOf(result);
+    expect(text.match(/### Description/g)).toHaveLength(2);
+    expect(markdownText(text)).toContain('Drop in to make patterns.');
+    expect(markdownText(text)).toContain('Special holiday session.');
+
+    const pagingIdx = data.notice.indexOf('More matches: call again with page 2.');
+    const repeatIdx = data.notice.indexOf(
+      'Repeated program descriptions are given once per page, on the first row of each event_id.',
+    );
+    const flagsIdx = data.notice.indexOf('Some booking flags are unknown for event 6646.');
+    const hoursIdx = data.notice.indexOf(
+      'Hours describe the current week only. Holidays and later dates may differ.',
+    );
+    expect(pagingIdx).toBeGreaterThanOrEqual(0);
+    expect(repeatIdx).toBeGreaterThan(pagingIdx);
+    expect(flagsIdx).toBeGreaterThan(repeatIdx);
+    expect(hoursIdx).toBeGreaterThan(flagsIdx);
+    checkNotice(
+      result,
+      'Repeated program descriptions are given once per page, on the first row of each event_id.',
+    );
+  });
+
+  it.each([
+    [
+      'unique events sharing identical text',
+      [
+        { ...row(1), event_id: 10, description: '<p>Shared copy.</p>' },
+        { ...row(2), event_id: 20, description: '<p>Shared copy.</p>' },
+      ],
+      {},
+    ],
+    [
+      'same event with differing descriptions',
+      [
+        { ...row(1), event_id: 10, description: '<p>Session A.</p>' },
+        { ...row(2), event_id: 10, description: '<p>Session B.</p>' },
+      ],
+      {},
+    ],
+    ['empty page', [], {}],
+    ['hours alone (limit 0)', [], { limit: 0 }],
+  ])('omits the repeated-description notice for %s', async (_label, rows, input) => {
+    serve(page(rows));
+    const result = await run(input);
+    checkLicense(result);
+    expect(structuredOf<{ notice?: string }>(result).notice ?? '').not.toContain(
+      'Repeated program descriptions',
+    );
+  });
+});
