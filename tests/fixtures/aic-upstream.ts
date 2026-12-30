@@ -460,6 +460,7 @@ export function exhibitionRecord(id: number, overrides: Record<string, unknown> 
     artwork_ids: [],
     artwork_titles: [],
     artist_ids: [],
+    document_ids: [],
     is_featured: null,
     ...overrides,
   };

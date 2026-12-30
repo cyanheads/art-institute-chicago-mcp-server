@@ -80,6 +80,7 @@ export const artworkSummaryShape = {
       'Latest year of the date span, negative for BCE; omitted when absent or implausible.',
     ),
   medium: z.string().optional().describe('Medium and support as displayed.'),
+  dimensions: z.string().optional().describe('Dimensions as catalogued.'),
   artwork_type: z.string().optional().describe('Artwork type, such as Painting or Print.'),
   department: z.string().optional().describe('Curatorial department.'),
   place_of_origin: z.string().optional().describe('Place the work was made.'),
@@ -152,6 +153,7 @@ export function summaryLines(artwork: ArtworkSummary): string[] {
     lines.push(`- **Publishing level:** ${inlineSafe(artwork.publishing_level)}`);
 
   if (artwork.medium) lines.push(`- **Medium:** ${inlineSafe(artwork.medium)}`);
+  if (artwork.dimensions) lines.push(`- **Dimensions:** ${inlineSafe(artwork.dimensions)}`);
   if (artwork.artwork_type) lines.push(`- **Type:** ${inlineSafe(artwork.artwork_type)}`);
   if (artwork.department) lines.push(`- **Department:** ${inlineSafe(artwork.department)}`);
   if (artwork.place_of_origin) {

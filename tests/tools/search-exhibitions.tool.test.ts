@@ -10,24 +10,40 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
+import { createPacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchExhibitions } from '@/mcp-server/tools/definitions/search-exhibitions.tool.js';
-import { disposeAicService } from '@/services/aic/aic-service.js';
+import { SEARCH_PREFERENCE } from '@/services/aic/aic-client.js';
+import { disposeAicService, getAicService } from '@/services/aic/aic-service.js';
 import { WINDOW_NOTICE } from '@/services/aic/aic-text.js';
 import {
+  artworkParams,
+  barrier,
+  behindFirewall,
   EXHIBITION_WHEN_FILTERS,
   exhibitionFromClause,
   exhibitionToClause,
   hangingResponder,
+  idSearchesOf,
   jsonResponder,
+  networkErrorResponder,
   numberedSearch,
+  type Responder,
+  routedFetch,
   scriptedFetch,
   searchBodyOf,
+  TEXTS,
+  textResponder,
   urlOfCall,
 } from '../fixtures/aic-service-kit.js';
 import {
   errorOf,
+  fieldOf,
   HOSTILE_INLINE,
   HOSTILE_INLINE_RENDERED,
   HOSTILE_INLINE_TEXT,
@@ -40,11 +56,16 @@ import {
 import {
   API_INVALID_LIMIT_BODY,
   API_INVALID_RESULTS_BODY,
+  API_NOT_FOUND_BODY,
   ARTWORK_LICENSE,
+  EDGE_BLOCK_HTML,
+  ES_BAD_REQUEST_TEXT,
   exhibitionRecord,
   IIIF_URL,
   IMAGE_ID,
   searchEnvelope,
+  textRecord,
+  textUuid,
 } from '../fixtures/aic-upstream.js';
 import { bulletItem, markdownBlocks, markdownHtml, markdownText } from '../fixtures/markdown.js';
 
@@ -66,7 +87,7 @@ interface ExhibitionsRun {
 type FetchFake = ReturnType<typeof scriptedFetch>;
 
 const FIELDS =
-  'id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artist_ids,is_featured';
+  'id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artist_ids,is_featured,document_ids';
 
 afterEach(() => {
   disposeAicService();
@@ -183,6 +204,7 @@ describe('artic_search_exhibitions request', () => {
       page: 1,
       limit: 10,
       fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
     });
     expect(out).toMatchObject({ when_applied: 'any', sort_applied: 'start_desc' });
   });
@@ -1191,5 +1213,623 @@ describe('artic_search_exhibitions format', () => {
     expect(structuredOf<ExhibitionsRun>(result).license_text).toBe(
       'License one\r\n# Fake heading\r\n\r\nLicense three',
     );
+  });
+
+  it('prints exhibition documents with title, safe link, and id, and equals format(output)', async () => {
+    const u1 = 'bf4c4b13-bdf8-14b7-499d-5a7edbbb4dc0';
+    const u2 = '3822e9ce-af6c-fe00-086d-5dac01c39aad';
+    installAicService(
+      routedFetch({
+        '/api/v1/exhibitions/search': jsonResponder(
+          searchEnvelope(
+            [
+              exhibitionRecord(6362, {
+                title: "Georgia O'Keeffe Retrospective",
+                short_description: '<p>Catalog available.</p>',
+                document_ids: [u1, u2],
+              }),
+            ],
+            1,
+          ),
+        ),
+        [TEXTS]: jsonResponder(
+          searchEnvelope([
+            textRecord(u1, {
+              title: 'AIC1970OKeeffe_comb.pdf',
+              content: `https://www.artic.edu/assets/${u1}?v=a[1]`,
+            }),
+            textRecord(u2, {
+              title: '',
+              content: `https://www.artic.edu/assets/${u2}`,
+            }),
+          ]),
+        ),
+      }),
+    );
+    const result = await search();
+    const out = structuredOf<ExhibitionsRun>(result);
+    const text = textOf(result);
+    expect(text).toContain('### Documents');
+    expect(markdownText(text)).toContain(
+      `AIC1970OKeeffe_comb.pdf · https://www.artic.edu/assets/${u1}?v=a%5B1%5D · id ${u1}`,
+    );
+    expect(markdownText(text)).toContain(
+      `(untitled) · https://www.artic.edu/assets/${u2} · id ${u2}`,
+    );
+    expect(text).not.toContain('a[1]');
+    const docs = fieldOf<{ id: string; title: string; url: string }[]>(
+      out.exhibitions[0],
+      'documents',
+    );
+    expect(docs).toEqual([
+      {
+        id: u1,
+        title: 'AIC1970OKeeffe_comb.pdf',
+        url: `https://www.artic.edu/assets/${u1}?v=a[1]`,
+      },
+      { id: u2, title: '', url: `https://www.artic.edu/assets/${u2}` },
+    ]);
+    const { totalCount, truncated, shown, cap, notice, ...output } = out;
+    void [totalCount, truncated, shown, cap, notice];
+    expect(searchExhibitions.format?.(output as never)).toEqual([{ type: 'text', text }]);
+  });
+
+  it('keeps hostile document titles, URLs, and ids inside their list item', async () => {
+    const id = 'uuid\r\n# Injected id';
+    installAicService(
+      routedFetch({
+        '/api/v1/exhibitions/search': jsonResponder(
+          searchEnvelope([exhibitionRecord(1, { document_ids: [id] })], 1),
+        ),
+        [TEXTS]: jsonResponder(
+          searchEnvelope([
+            textRecord(id, {
+              title: 'Catalog&#13;&#10;# Injected [x] &lt;tag&gt;\u0007\u202e',
+              content: 'https://www.artic.edu/assets/x\n# Injected url',
+            }),
+          ]),
+        ),
+      }),
+    );
+    const result = await search();
+    const text = textOf(result);
+    expect(hasNoUnsafeCharacters(text)).toBe(true);
+    expect(text.split('\n').filter((line) => line.startsWith('# Injected'))).toEqual([]);
+    const blocks = markdownBlocks(text);
+    expect(blocks.filter((block) => block.type === 'heading').map((block) => block.text)).toEqual([
+      'Exhibitions (1 on this page)',
+      'Synthetic Exhibition 1 (id 1)',
+      'Documents',
+      'License',
+    ]);
+    expect(blocks).toContainEqual(
+      bulletItem(
+        'Catalog # Injected [x] <tag> · https://www.artic.edu/assets/x%0A#%20Injected%20url · id uuid\n# Injected id',
+      ),
+    );
+    const [doc] = fieldOf<{ id: string; title: string; url: string }[]>(
+      structuredOf<ExhibitionsRun>(result).exhibitions[0],
+      'documents',
+    );
+    expect(doc).toEqual({
+      id,
+      title: 'Catalog\n# Injected [x] <tag>\u0007\u202e',
+      url: 'https://www.artic.edu/assets/x\n# Injected url',
+    });
+  });
+});
+
+// --- Scanned exhibition catalogues (documents) --------------------------------------------------
+
+describe('artic_search_exhibitions documents', () => {
+  const EXHIBITIONS = '/api/v1/exhibitions/search';
+  const DEGRADED_NOTICE =
+    'The scanned exhibition catalogues could not be loaded; the exhibition records themselves are complete. Call artic_search_exhibitions again to retry.';
+
+  const paths = (fetchFake: FetchFake) =>
+    fetchFake.mock.calls.map(([url]) => new URL(url).pathname.replace('/api/v1', ''));
+
+  const textIds = (count: number, from = 1) =>
+    Array.from({ length: count }, (_, index) => textUuid(from + index));
+
+  const requestedTextIds = (url: string, init: RequestInit): string[] => {
+    const body = (typeof init.body === 'string' ? JSON.parse(init.body) : searchBodyOf(url)) as {
+      query: { bool: { filter: [{ terms: { id: string[] } }] } };
+    };
+    return body.query.bool.filter[0].terms.id;
+  };
+
+  /** Serves `/exhibitions/search` and `/texts/search` (or a custom responder / reversed records). */
+  function serveWithTexts(
+    exhibitions: unknown[],
+    texts: Responder | Record<string, unknown>[] | undefined,
+    total = exhibitions.length,
+    options?: Parameters<typeof installAicService>[1],
+  ): FetchFake {
+    const routes: Record<string, Responder> = {
+      [EXHIBITIONS]: jsonResponder(searchEnvelope(exhibitions, total)),
+    };
+    if (texts !== undefined) {
+      routes[TEXTS] = Array.isArray(texts)
+        ? (url, init) => {
+            const wanted = new Set(requestedTextIds(url, init));
+            const matched = texts.filter((row) => wanted.has(String(row.id))).reverse();
+            return jsonResponder(searchEnvelope(matched))(url, init);
+          }
+        : texts;
+    }
+    return installAicService(routedFetch(routes), options);
+  }
+
+  it('describes documents, file-name titles, non-CC0 file rights, and degradation on the schema', () => {
+    expect(searchExhibitions.description).toMatch(/documents/);
+    expect(searchExhibitions.description).toMatch(/file names/i);
+    expect(searchExhibitions.description).toMatch(/beyond CC0/i);
+    expect(z.toJSONSchema(searchExhibitions.output)).toMatchObject({
+      properties: {
+        exhibitions: {
+          items: {
+            properties: {
+              documents: {
+                description: expect.stringMatching(/file names.*beyond CC0/i),
+                items: {
+                  properties: {
+                    id: { description: expect.any(String) },
+                    title: { description: expect.stringMatching(/file name/i) },
+                    url: { description: expect.any(String) },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(searchExhibitions.enrichment?.notice?.description).toMatch(/scanned catalogues/i);
+  });
+
+  it('makes zero /texts/search calls when no exhibition on the page carries document_ids', async () => {
+    const fetchFake = serveWithTexts(
+      [
+        exhibitionRecord(8965, { document_ids: [] }),
+        exhibitionRecord(8966, { document_ids: null }),
+        exhibitionRecord(8967, { document_ids: ['', '   ', null, 42] }),
+        { id: 8968, title: 'Sparse show' },
+      ],
+      undefined,
+    );
+    const out = structuredOf<ExhibitionsRun>(await search());
+    expect(paths(fetchFake)).toEqual(['/exhibitions/search']);
+    for (const row of out.exhibitions) {
+      expect(row).not.toHaveProperty('documents');
+      expect(row).not.toHaveProperty('document_ids');
+    }
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('makes zero /texts/search calls on an empty or past-the-end page', async () => {
+    const fetchFake = serveWithTexts([], undefined, 25);
+    const out = structuredOf<ExhibitionsRun>(await search({ page: 4 }));
+    expect(paths(fetchFake)).toEqual(['/exhibitions/search']);
+    expect(out.exhibitions).toEqual([]);
+  });
+
+  it('loads realistic exhibition catalogues, deduplicates ids, preserves exhibition order, and drops type', async () => {
+    const okeeffeId = 'bf4c4b13-bdf8-14b7-499d-5a7edbbb4dc0';
+    const armory1 = '3822e9ce-af6c-fe00-086d-5dac01c39aad';
+    const armory2 = '05e6d775-d936-46f8-ef09-3e1bde264632';
+    const fetchFake = serveWithTexts(
+      [
+        exhibitionRecord(6362, {
+          title: "Georgia O'Keeffe Retrospective",
+          short_description: '<p>Catalog available.</p>',
+          document_ids: [okeeffeId, '', okeeffeId],
+        }),
+        exhibitionRecord(4568, {
+          title: 'International Exhibition of Modern Art. The Armory Show.',
+          document_ids: [armory1, armory2, okeeffeId],
+        }),
+        exhibitionRecord(8965, {
+          title: 'Of Gods and Glamour',
+          document_ids: [],
+        }),
+      ],
+      [
+        // Upstream returns scrambled order (as observed live for 6362 + 4568).
+        textRecord(armory2, { title: 'N5015.A8_F67_1913.pdf' }),
+        textRecord(okeeffeId, { title: '<em>AIC1970OKeeffe_comb.pdf</em>' }),
+        textRecord(armory1, { title: 'AIC1913IntlModArt_comb.pdf' }),
+      ],
+    );
+    const result = await search();
+    const out = structuredOf<ExhibitionsRun>(result);
+    expect(paths(fetchFake)).toEqual(['/exhibitions/search', '/texts/search']);
+    expect(idSearchesOf(fetchFake, TEXTS)).toEqual([
+      { ids: [okeeffeId, armory1, armory2], fields: 'id,title,type,content' },
+    ]);
+    expect(out.exhibitions[0]?.documents).toEqual([
+      {
+        id: okeeffeId,
+        title: 'AIC1970OKeeffe_comb.pdf',
+        url: `https://www.artic.edu/assets/${okeeffeId}`,
+      },
+    ]);
+    expect(out.exhibitions[1]?.documents).toEqual([
+      {
+        id: armory1,
+        title: 'AIC1913IntlModArt_comb.pdf',
+        url: `https://www.artic.edu/assets/${armory1}`,
+      },
+      {
+        id: armory2,
+        title: 'N5015.A8_F67_1913.pdf',
+        url: `https://www.artic.edu/assets/${armory2}`,
+      },
+      {
+        id: okeeffeId,
+        title: 'AIC1970OKeeffe_comb.pdf',
+        url: `https://www.artic.edu/assets/${okeeffeId}`,
+      },
+    ]);
+    expect(out.exhibitions[2]).not.toHaveProperty('documents');
+    for (const row of out.exhibitions) {
+      expect(row).not.toHaveProperty('document_ids');
+    }
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('drops non-text ids and non-HTTP(S) URLs, omitting documents when none resolve (exhibition 2338 pattern)', async () => {
+    const imageOnlyIds = textIds(25, 1);
+    const mixedText = textUuid(101);
+    const mixedImage = textUuid(102);
+    const badUrlText = textUuid(103);
+    const ftpUrlText = textUuid(104);
+    const onlyBadUrlText = textUuid(105);
+    serveWithTexts(
+      [
+        exhibitionRecord(2338, {
+          title: 'Making Place: The Architecture of David Adjaye',
+          document_ids: imageOnlyIds,
+        }),
+        exhibitionRecord(6902, {
+          title: 'Chicago and Vicinity 79th Annual: Prints and Multiples',
+          document_ids: [mixedImage, badUrlText, mixedText, ftpUrlText],
+        }),
+        exhibitionRecord(9001, {
+          title: 'Only unsafe link',
+          document_ids: [onlyBadUrlText],
+        }),
+      ],
+      [
+        // None of exhibition 2338's 25 /images ids exist in /texts.
+        textRecord(mixedText, { title: 'AIC1981C&V79th_comb.pdf' }),
+        textRecord(badUrlText, { content: 'javascript:alert(1)' }),
+        textRecord(ftpUrlText, { content: 'ftp://www.artic.edu/assets/old.pdf' }),
+        textRecord(onlyBadUrlText, { content: '' }),
+      ],
+    );
+    const result = await search();
+    const out = structuredOf<ExhibitionsRun>(result);
+    expect(out.exhibitions[0]).not.toHaveProperty('documents');
+    expect(out.exhibitions[1]?.documents).toEqual([
+      {
+        id: mixedText,
+        title: 'AIC1981C&V79th_comb.pdf',
+        url: `https://www.artic.edu/assets/${mixedText}`,
+      },
+    ]);
+    expect(out.exhibitions[2]).not.toHaveProperty('documents');
+    expect(textOf(result)).not.toContain('javascript:');
+    expect(textOf(result)).not.toContain('ftp://');
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('chunks >100 unique document_ids into concurrent 100-id POST requests behind the firewall and preserves order across chunk boundaries', async () => {
+    const ids = textIds(137, 1);
+    const records = ids.map((id) => textRecord(id, { title: `Doc ${id.slice(-4)}` }));
+    const hold = barrier(2);
+    const textsResponder: Responder = hold(
+      behindFirewall((url, init) => {
+        const wanted = new Set(requestedTextIds(url, init));
+        const matched = records.filter((row) => wanted.has(row.id)).reverse();
+        return jsonResponder(searchEnvelope(matched))(url, init);
+      }),
+    );
+    const fetchFake = serveWithTexts(
+      [
+        exhibitionRecord(1, { document_ids: ids.slice(0, 80) }),
+        // Straddles the 100-id chunk boundary (80..119).
+        exhibitionRecord(2, { document_ids: ids.slice(80, 120) }),
+        exhibitionRecord(3, { document_ids: ids.slice(120, 137) }),
+      ],
+      textsResponder,
+    );
+    const out = structuredOf<ExhibitionsRun>(await search());
+    const searches = idSearchesOf(fetchFake, TEXTS);
+    expect(searches.map((entry) => entry.ids.length)).toEqual([100, 37]);
+    expect(searches[0]?.ids).toEqual(ids.slice(0, 100));
+    expect(searches[1]?.ids).toEqual(ids.slice(100, 137));
+    expect(fieldOf<{ id: string }[]>(out.exhibitions[0], 'documents').map((doc) => doc.id)).toEqual(
+      ids.slice(0, 80),
+    );
+    expect(fieldOf<{ id: string }[]>(out.exhibitions[1], 'documents').map((doc) => doc.id)).toEqual(
+      ids.slice(80, 120),
+    );
+    expect(fieldOf<{ id: string }[]>(out.exhibitions[2], 'documents').map((doc) => doc.id)).toEqual(
+      ids.slice(120, 137),
+    );
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('does not cap exactly 400 unique document_ids across 4 concurrent chunks', async () => {
+    const ids = textIds(400, 1);
+    const records = ids.map((id) => textRecord(id));
+    const hold = barrier(4);
+    const fetchFake = serveWithTexts(
+      [
+        exhibitionRecord(1, { document_ids: ids.slice(0, 200) }),
+        exhibitionRecord(2, { document_ids: ids.slice(200, 400) }),
+      ],
+      hold((url, init) => {
+        const wanted = new Set(requestedTextIds(url, init));
+        return jsonResponder(searchEnvelope(records.filter((row) => wanted.has(row.id))))(
+          url,
+          init,
+        );
+      }),
+    );
+    const out = structuredOf<ExhibitionsRun>(await search());
+    expect(idSearchesOf(fetchFake, TEXTS).map((entry) => entry.ids.length)).toEqual([
+      100, 100, 100, 100,
+    ]);
+    expect(fieldOf<unknown[]>(out.exhibitions[0], 'documents')).toHaveLength(200);
+    expect(fieldOf<unknown[]>(out.exhibitions[1], 'documents')).toHaveLength(200);
+    expect(out).not.toHaveProperty('notice');
+  });
+
+  it('caps at 400 unique document_ids across exhibitions and discloses affected ids on both surfaces', async () => {
+    const ids = textIds(405, 1);
+    const records = ids.map((id) => textRecord(id));
+    const fetchFake = serveWithTexts(
+      [
+        exhibitionRecord(10, { document_ids: ids.slice(0, 200) }),
+        exhibitionRecord(20, { document_ids: ids.slice(200, 402) }),
+        exhibitionRecord(30, { document_ids: ids.slice(402, 405) }),
+      ],
+      records,
+    );
+    const result = await search();
+    const out = structuredOf<ExhibitionsRun>(result);
+    const requested = idSearchesOf(fetchFake, TEXTS).flatMap((entry) => entry.ids);
+    expect(requested).toHaveLength(400);
+    expect(requested[399]).toBe(textUuid(400));
+    expect(fieldOf<unknown[]>(out.exhibitions[0], 'documents')).toHaveLength(200);
+    expect(fieldOf<unknown[]>(out.exhibitions[1], 'documents')).toHaveLength(200);
+    expect(out.exhibitions[2]).not.toHaveProperty('documents');
+    const expectedNotice =
+      'Scanned exhibition catalogues are capped at 400 document ids per call; exhibitions 20, 30 are missing some or all of them. Call artic_search_exhibitions with a smaller limit to load them.';
+    expect(out.notice).toBe(expectedNotice);
+    expect(
+      result.content.some((block) => block.type === 'text' && block.text.includes(expectedNotice)),
+    ).toBe(true);
+  });
+
+  it('uses singular wording when one exhibition on a multi-row page exceeds the 400-id cap', async () => {
+    const ids = textIds(401, 1);
+    const records = ids.map((id) => textRecord(id));
+    serveWithTexts(
+      [
+        exhibitionRecord(10, { document_ids: ids.slice(0, 200) }),
+        exhibitionRecord(20, { document_ids: ids.slice(200, 401) }),
+      ],
+      records,
+    );
+    const out = structuredOf<ExhibitionsRun>(await search());
+    expect(out.notice).toBe(
+      'Scanned exhibition catalogues are capped at 400 document ids per call; exhibition 20 is missing some or all of them. Call artic_search_exhibitions with a smaller limit to load them.',
+    );
+  });
+
+  it('discloses when a single exhibition alone exceeds the 400-id cap without suggesting a smaller limit', async () => {
+    const ids = textIds(401, 1);
+    const records = ids.map((id) => textRecord(id));
+    serveWithTexts([exhibitionRecord(77, { document_ids: ids })], records);
+    const out = structuredOf<ExhibitionsRun>(await search({ limit: 1 }));
+    expect(fieldOf<unknown[]>(out.exhibitions[0], 'documents')).toHaveLength(400);
+    expect(out.notice).toBe(
+      'Scanned exhibition catalogues are capped at 400 document ids per call. Exhibition 77 alone exceeds this cap.',
+    );
+  });
+
+  it.each([
+    ['429 rate limit', jsonResponder({}, 429)],
+    ['403 edge block', textResponder(EDGE_BLOCK_HTML, 403, { 'content-type': 'text/html' })],
+    ['400 text body', textResponder(ES_BAD_REQUEST_TEXT, 400)],
+    ['404 API error body', jsonResponder(API_NOT_FOUND_BODY, 404)],
+    ['500 server error', textResponder('boom', 500, { 'content-type': 'text/plain' })],
+    ['200 non-JSON body', textResponder('<html>maintenance</html>', 200)],
+    ['200 without data envelope', jsonResponder({ unexpected: true })],
+    ['network failure', networkErrorResponder()],
+  ])(
+    'degrades on a %s from /texts/search, keeping complete exhibitions and retry notice on both surfaces',
+    async (_name, responder) => {
+      serveWithTexts(
+        [
+          exhibitionRecord(6362, { document_ids: [textUuid(1)] }),
+          exhibitionRecord(8965, { document_ids: [] }),
+        ],
+        responder,
+      );
+      const result = await search();
+      const out = structuredOf<ExhibitionsRun>(result);
+      expect(out.exhibitions.map((row) => row.id)).toEqual([6362, 8965]);
+      for (const row of out.exhibitions) expect(row).not.toHaveProperty('documents');
+      expect(out.notice).toBe(DEGRADED_NOTICE);
+      expect(
+        result.content.some(
+          (block) => block.type === 'text' && block.text.includes(DEGRADED_NOTICE),
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(result)).not.toContain('artic-test-index');
+    },
+  );
+
+  it('degrades on a /texts/search timeout', async () => {
+    serveWithTexts([exhibitionRecord(6362, { document_ids: [textUuid(1)] })], hangingResponder, 1, {
+      retry: { baseDelayMs: 0, deadlineMs: 50 },
+    });
+    const out = structuredOf<ExhibitionsRun>(await search());
+    expect(out.exhibitions).toHaveLength(1);
+    expect(out.exhibitions[0]).not.toHaveProperty('documents');
+    expect(out.notice).toBe(DEGRADED_NOTICE);
+  });
+
+  it('degrades all-or-nothing when one of multiple /texts/search chunks fails so straddling shows never truncate silently', async () => {
+    const ids = textIds(150, 1);
+    let textCalls = 0;
+    serveWithTexts(
+      [
+        exhibitionRecord(1, { document_ids: ids.slice(0, 60) }),
+        exhibitionRecord(2, { document_ids: ids.slice(60, 150) }),
+      ],
+      (url, init) => {
+        textCalls += 1;
+        const chunk = requestedTextIds(url, init);
+        if (chunk.length === 100) {
+          return jsonResponder(searchEnvelope(chunk.map((id) => textRecord(id))))(url, init);
+        }
+        return textResponder('chunk 2 failed', 500, { 'content-type': 'text/plain' })(url, init);
+      },
+      25,
+    );
+    const result = await search({ limit: 2 });
+    const out = structuredOf<ExhibitionsRun>(result);
+    expect(textCalls).toBeGreaterThanOrEqual(2);
+    expect(out.exhibitions.map((row) => row.id)).toEqual([1, 2]);
+    expect(out.exhibitions[0]).not.toHaveProperty('documents');
+    expect(out.exhibitions[1]).not.toHaveProperty('documents');
+    // Appends after pagination notice on both surfaces.
+    expect(out.notice).toBe(`More matches: call again with page 2. ${DEGRADED_NOTICE}`);
+    expect(
+      result.content.some(
+        (block) =>
+          block.type === 'text' &&
+          block.text.includes(`More matches: call again with page 2. ${DEGRADED_NOTICE}`),
+      ),
+    ).toBe(true);
+  });
+
+  it('logs a degraded /texts/search failure at warning level', async () => {
+    serveWithTexts(
+      [exhibitionRecord(6362, { document_ids: [textUuid(1)] })],
+      jsonResponder({}, 500),
+    );
+    const ctx = createMockContext({ errors: searchExhibitions.errors });
+    const output = await searchExhibitions.handler(searchExhibitions.input.parse({}), ctx);
+    expect(output.exhibitions).toHaveLength(1);
+    expect(output.exhibitions[0]).not.toHaveProperty('documents');
+    const log = ctx.log as MockContextLogger;
+    expect(log.calls.some((call) => call.level === 'warning')).toBe(true);
+  });
+
+  it('rethrows caller cancellation during /texts/search instead of degrading', async () => {
+    const controller = new AbortController();
+    const reason = new DOMException('cancelled by caller', 'AbortError');
+    const fetchFake = serveWithTexts(
+      [exhibitionRecord(6362, { document_ids: [textUuid(1)] })],
+      (url, init) => {
+        controller.abort(reason);
+        return hangingResponder(url, init);
+      },
+    );
+    const result = await runToolContract(searchExhibitions, {} as never, {
+      context: { signal: controller.signal },
+    });
+    expect(errorOf(result).code).toBe(JsonRpcErrorCode.RequestCancelled);
+    expect(paths(fetchFake)).toEqual(['/exhibitions/search', '/texts/search']);
+  });
+
+  it('lets primary calls overtake queued secondary /texts/search chunks and degrades cleanly on pacer shed', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    const ids = textIds(201, 1);
+    const pacer = createPacer({ name: 'aic-test-exh-priority', minStartGapMs: 7_000 });
+    installAicService(
+      routedFetch({
+        [EXHIBITIONS]: (url, init) => {
+          order.push('/exhibitions/search');
+          return jsonResponder(searchEnvelope([exhibitionRecord(6362, { document_ids: ids })], 1))(
+            url,
+            init,
+          );
+        },
+        [TEXTS]: (url, init) => {
+          order.push('/texts/search');
+          return jsonResponder(
+            searchEnvelope(requestedTextIds(url, init).map((id) => textRecord(id))),
+          )(url, init);
+        },
+        '/api/v1/artworks/search': (url, init) => {
+          order.push('/artworks/search');
+          return jsonResponder(searchEnvelope([], 0))(url, init);
+        },
+      }),
+      { pacer, retry: { baseDelayMs: 0, maxRetries: 0 } },
+    );
+
+    // Exhibition search succeeds immediately (slot 0), then queues 3 secondary /texts chunks.
+    const exhibitionsPromise = search();
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Primary artwork search arrives while chunk 1 is parked at t=7s and chunks 2-3 wait in #secondaryQueue.
+    const primaryPromise = getAicService().searchArtworks(
+      artworkParams({ query: 'monet' }),
+      createMockContext(),
+    );
+    await vi.advanceTimersByTimeAsync(30_000);
+    const [exhResult, artworkResult] = await Promise.all([exhibitionsPromise, primaryPromise]);
+    expect(artworkResult.total).toBe(0);
+    // Primary /artworks/search dispatched before the later secondary /texts/search chunk(s).
+    const primaryIdx = order.indexOf('/artworks/search');
+    expect(primaryIdx).toBeGreaterThan(0);
+    expect(primaryIdx).toBeLessThanOrEqual(2);
+    // Because chunk 3 waited past LINKED_LOAD_MAX_WAIT_MS (12 s) and shed, exhibitions degraded cleanly.
+    const out = structuredOf<ExhibitionsRun>(exhResult);
+    expect(out.exhibitions).toHaveLength(1);
+    expect(out.exhibitions[0]).not.toHaveProperty('documents');
+    expect(out.notice).toBe(DEGRADED_NOTICE);
+  });
+
+  it('rethrows RequestCancelled on service disposal and non-McpError failures during /texts/search instead of degrading', async () => {
+    vi.useFakeTimers();
+    const pacer = createPacer({ name: 'aic-test-exh-dispose', minStartGapMs: 7_000 });
+    installAicService(
+      routedFetch({
+        [EXHIBITIONS]: jsonResponder(
+          searchEnvelope([exhibitionRecord(6362, { document_ids: textIds(150, 1) })], 1),
+        ),
+        [TEXTS]: hangingResponder,
+      }),
+      { pacer, retry: { baseDelayMs: 0, maxRetries: 0 } },
+    );
+    const pending = runToolContract(searchExhibitions, {} as never);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // Dispose the service while /texts/search chunks are queued with an unaborted caller signal.
+    disposeAicService();
+    const disposed = await pending;
+    expect(errorOf(disposed).code).toBe(JsonRpcErrorCode.RequestCancelled);
+
+    vi.useRealTimers();
+    serveWithTexts([exhibitionRecord(6362, { document_ids: [textUuid(1)] })], []);
+    const spy = vi
+      .spyOn(getAicService(), 'getTexts')
+      .mockRejectedValueOnce(new TypeError('unexpected programmer bug'));
+    try {
+      const ctx = createMockContext({ errors: searchExhibitions.errors });
+      await expect(
+        searchExhibitions.handler(searchExhibitions.input.parse({}), ctx),
+      ).rejects.toThrow(TypeError);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

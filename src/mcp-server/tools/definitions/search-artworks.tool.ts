@@ -120,6 +120,18 @@ const SearchInput = z.object({
   acquisition_year: blankAsUnset(z.enum(['recorded', 'unrecorded']).optional()).describe(
     'Filter by whether the museum records an acquisition fiscal year. Use recorded for works with a year or unrecorded for works without one. Omit acquired_from and acquired_to with unrecorded.',
   ),
+  height_from: numberInput(z.number().int().positive().optional()).describe(
+    'Minimum height in whole centimetres (at least 1; fractional measurements are rounded down, so 20.3 cm is indexed as 20). Diameter counts when height is absent. A work can hold several measurements (unframed, framed, sheet) and matches when any one is in range; height and width can come from different measurements (check dimensions on the row).',
+  ),
+  height_to: numberInput(z.number().int().positive().optional()).describe(
+    'Maximum height in whole centimetres (at least 1; fractional measurements are rounded down, so 20.3 cm matches 20). Diameter counts when height is absent. A work can hold several measurements (unframed, framed, sheet) and matches when any one is in range; height and width can come from different measurements (check dimensions on the row).',
+  ),
+  width_from: numberInput(z.number().int().positive().optional()).describe(
+    'Minimum width in whole centimetres (at least 1; fractional measurements are rounded down, so 20.3 cm is indexed as 20). Diameter counts when width is absent. A work can hold several measurements (unframed, framed, sheet) and matches when any one is in range; height and width can come from different measurements (check dimensions on the row).',
+  ),
+  width_to: numberInput(z.number().int().positive().optional()).describe(
+    'Maximum width in whole centimetres (at least 1; fractional measurements are rounded down, so 20.3 cm matches 20). Diameter counts when width is absent. A work can hold several measurements (unframed, framed, sheet) and matches when any one is in range; height and width can come from different measurements (check dimensions on the row).',
+  ),
   provenance: blankAsUnset(z.enum(['recorded', 'unrecorded']).optional()).describe(
     'recorded keeps only works whose record carries provenance text and unrecorded only those without it. Presence does not establish completeness. Web Basic records lack provenance, exhibition history, publication history and inscriptions. With acquired_from or acquired_to, works with no recorded acquisition year are still left out.',
   ),
@@ -211,6 +223,17 @@ function zeroHitFragments(input: SearchInputValues, textSearched: boolean): stri
       'Widen year_from/year_to; a work matches when its date span overlaps the range.',
     );
   }
+  const hasHeight = input.height_from !== undefined || input.height_to !== undefined;
+  const hasWidth = input.width_from !== undefined || input.width_to !== undefined;
+  if (hasHeight || hasWidth) {
+    const axes =
+      hasHeight && hasWidth
+        ? 'height_from/height_to and width_from/width_to'
+        : hasHeight
+          ? 'height_from/height_to'
+          : 'width_from/width_to';
+    fragments.push(`Widen or omit ${axes}; indexed values are whole centimetres rounded down.`);
+  }
   if (input.publishing_level) fragments.push('Drop publishing_level to include all record levels.');
   for (const field of HISTORY_FIELDS) {
     if (input[field]) fragments.push(`Try a different search in ${field} or omit that filter.`);
@@ -226,7 +249,7 @@ function zeroHitFragments(input: SearchInputValues, textSearched: boolean): stri
 export const searchArtworks = tool('artic_search_artworks', {
   title: 'Search artworks',
   description:
-    'Search the Art Institute of Chicago collection by text and structured filters, ranked by relevance or sorted by date or acquisition year. Text matches all words across titles, artists, descriptions, provenance, and other catalog fields; common English words such as the and of, and punctuation standing alone, are ignored. Filters combine with AND. Vocabulary filters match whole values, ignoring case, apostrophe and dash variants, and repeated spaces. Results reach the first 1,000 matches; narrow with filters for more. Set limit to 0 with facets to get only counts. Use artic_lookup_vocabulary for filter values and artic_get_artworks for full records.',
+    'Search the Art Institute of Chicago collection by text and structured filters (including height and width in whole centimetres), ranked by relevance or sorted by date or acquisition year. Text matches all words across titles, artists, descriptions, provenance, and other catalog fields; common English words such as the and of, and punctuation standing alone, are ignored. Filters combine with AND. Vocabulary filters match whole values, ignoring case, apostrophe and dash variants, and repeated spaces. Size filters match any measurement on a work (diameter counts when height or width is absent) and exclude works without structured dimensions. Results reach the first 1,000 matches; narrow with filters for more. Set limit to 0 with facets to get only counts. Use artic_lookup_vocabulary for filter values and artic_get_artworks for full records.',
   annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true },
   input: SearchInput,
   output: z.object({
@@ -292,7 +315,7 @@ export const searchArtworks = tool('artic_search_artworks', {
       .string()
       .optional()
       .describe(
-        'Guidance when nothing matched, more pages exist, the page was shortened at match 1,000, the reachable window is exhausted, has_image returned rows with no primary image, or a row has an image of unknown width.',
+        'Guidance when nothing matched, more pages exist, the page was shortened at match 1,000, the reachable window is exhausted, has_image returned rows with no primary image, a row has an image of unknown width, or acquisition or size filters excluded works without structured values.',
       ),
   },
   errors: [
@@ -357,6 +380,15 @@ export const searchArtworks = tool('artic_search_artworks', {
       severity: 'notice',
       recovery:
         'Remove acquired_from and acquired_to to find works with no recorded acquisition year, or omit acquisition_year to search by range.',
+    },
+    {
+      reason: 'invalid_dimension_range',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'height_from is greater than height_to, or width_from is greater than width_to.',
+      retryable: false,
+      severity: 'notice',
+      recovery:
+        'Set height_from at or below height_to and width_from at or below width_to, in whole centimetres.',
     },
     {
       reason: 'rate_limited',
@@ -450,6 +482,28 @@ export const searchArtworks = tool('artic_search_artworks', {
         `acquired_from ${input.acquired_from} is later than acquired_to ${input.acquired_to}.`,
       );
     }
+    const hasHeightRange = input.height_from !== undefined || input.height_to !== undefined;
+    const hasWidthRange = input.width_from !== undefined || input.width_to !== undefined;
+    if (
+      input.height_from !== undefined &&
+      input.height_to !== undefined &&
+      input.height_from > input.height_to
+    ) {
+      throw ctx.fail(
+        'invalid_dimension_range',
+        `height_from ${input.height_from} is greater than height_to ${input.height_to}.`,
+      );
+    }
+    if (
+      input.width_from !== undefined &&
+      input.width_to !== undefined &&
+      input.width_from > input.width_to
+    ) {
+      throw ctx.fail(
+        'invalid_dimension_range',
+        `width_from ${input.width_from} is greater than width_to ${input.width_to}.`,
+      );
+    }
 
     // `*` matches every artwork, so it searches like an omitted query: no text condition, popularity order.
     const result = await getAicService().searchArtworks(
@@ -501,6 +555,15 @@ export const searchArtworks = tool('artic_search_artworks', {
       fragments.push(
         `Drop acquisition_year "${input.acquisition_year}" to include works ${input.acquisition_year === 'recorded' ? 'without' : 'with'} a recorded acquisition year.`,
       );
+    }
+    if (hasHeightRange && hasWidthRange) {
+      fragments.push(
+        'Works missing a structured height or width (with diameter counting when either is absent) are excluded.',
+      );
+    } else if (hasHeightRange) {
+      fragments.push('Works with no structured height or diameter are excluded.');
+    } else if (hasWidthRange) {
+      fragments.push('Works with no structured width or diameter are excluded.');
     }
     const notice = fragments.join(' ');
     if (paging.has_more) ctx.enrich.truncated({ shown, cap: input.limit, guidance: notice });

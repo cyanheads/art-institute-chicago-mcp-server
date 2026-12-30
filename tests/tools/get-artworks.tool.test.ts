@@ -650,6 +650,31 @@ describe('artic_get_artworks results', () => {
     expect(text).toContain('- **Reference number:** 1964.336\n');
   });
 
+  it('prints dimensions once per record and omits the line when unrecorded', async () => {
+    serve([
+      artworkRecord(61616, {
+        dimensions: '15.5 × 24.3 cm (6 1/8 × 9 9/16 in.); Framed: 25.4 × 35.6 cm (10 × 14 in.)',
+      }),
+      artworkRecord(105203, { dimensions: MULTI_LINE_VALUES.dimensions }),
+      artworkRecord(146989, { dimensions: null }),
+    ]);
+    const result = await get({ ids: [61616, 105203, 146989], include_related_media: false });
+    const [sketch, triptych, unrecorded] = structuredOf<GetRun>(result).artworks;
+    expect(sketch?.dimensions).toBe(
+      '15.5 × 24.3 cm (6 1/8 × 9 9/16 in.); Framed: 25.4 × 35.6 cm (10 × 14 in.)',
+    );
+    expect(triptych?.dimensions).toBe(MULTI_LINE_VALUES.dimensions);
+    expect(unrecorded).not.toHaveProperty('dimensions');
+    const text = textOf(result);
+    expect(text.match(/\*\*Dimensions:\*\*/g)).toHaveLength(2);
+    expect(text).toContain(
+      '- **Dimensions:** 15.5 × 24.3 cm (6 1/8 × 9 9/16 in.); Framed: 25.4 × 35.6 cm (10 × 14 in.)\n',
+    );
+    expect(markdownBlocks(text)).toContainEqual(
+      bulletItem(`Dimensions: ${asLines(MULTI_LINE_VALUES.dimensions)}`),
+    );
+  });
+
   it('omits placeholder years but keeps the display date', async () => {
     serve([placeholderYearArtworkRecord(6)]);
     const [record] = structuredOf<GetRun>(await get({ ids: [6] })).artworks;

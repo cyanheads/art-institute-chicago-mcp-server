@@ -77,7 +77,7 @@ import {
  * deadline a main request waits out, so a full queue drops these loads first; above the pacer's
  * base cooldown, so a linked request can wait through one 10-second pause.
  */
-const LINKED_LOAD_MAX_WAIT_MS = 12_000;
+export const LINKED_LOAD_MAX_WAIT_MS = 12_000;
 /**
  * A full 10-second cooldown sheds queued widths before linked records. Widths already in
  * flight can still arrive; an alternate whose width did not load keeps its 843 px url.
@@ -96,6 +96,7 @@ const ARTWORK_SEARCH_FIELDS = [
   'date_start',
   'date_end',
   'medium_display',
+  'dimensions',
   'artwork_type_title',
   'department_title',
   'place_of_origin',
@@ -162,7 +163,7 @@ const AGENT_FIELDS =
   'id,title,sort_title,alt_titles,is_artist,agent_type_title,birth_date,death_date,description,ulan_id';
 
 const exhibitionFields = (includeTitles: boolean) =>
-  `id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids${includeTitles ? ',artwork_titles' : ''},artist_ids,is_featured`;
+  `id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids${includeTitles ? ',artwork_titles' : ''},artist_ids,is_featured,document_ids`;
 
 const MOBILE_SOUND_FIELDS = 'id,title,web_url,transcript';
 
@@ -201,6 +202,10 @@ export interface ArtworkSearchParams {
   has_image: boolean;
   /** At least one linked sound recording (`sound_ids`). */
   has_sound: boolean;
+  /** Minimum height in whole cm (`dimensions_detail.height`, or `diameter` when height is absent). */
+  height_from?: number | undefined;
+  /** Maximum height in whole cm (`dimensions_detail.height`, or `diameter` when height is absent). */
+  height_to?: number | undefined;
   limit: number;
   material?: string | undefined;
   on_view_only: boolean;
@@ -217,6 +222,10 @@ export interface ArtworkSearchParams {
   subject?: string | undefined;
   technique?: string | undefined;
   theme?: string | undefined;
+  /** Minimum width in whole cm (`dimensions_detail.width`, or `diameter` when width is absent). */
+  width_from?: number | undefined;
+  /** Maximum width in whole cm (`dimensions_detail.width`, or `diameter` when width is absent). */
+  width_to?: number | undefined;
   year_from?: number | undefined;
   year_to?: number | undefined;
 }
@@ -318,6 +327,8 @@ export interface ExhibitionSearchParams {
 }
 
 export interface ExhibitionSearchResult {
+  /** Cleaned, deduplicated candidate `/texts` asset ids per exhibition id, in museum order. */
+  document_ids: Map<number, string[]>;
   exhibitions: Exhibition[];
   license_text: string;
   sort_applied: ExhibitionSort;
@@ -646,6 +657,9 @@ export class AicService {
     );
     const iiifUrl = iiifBase(envelope);
     return {
+      document_ids: new Map(
+        envelope.data.map((raw) => [raw.id, [...new Set(stringList(raw.document_ids))]]),
+      ),
       exhibitions: envelope.data.map((raw) => toExhibition(raw, iiifUrl, includeTitles)),
       license_text: licenseText(envelope),
       sort_applied: sortApplied,
@@ -742,7 +756,7 @@ export class AicService {
       schema,
       TTL_MS.record,
       ctx,
-      { maxWaitMs },
+      { maxWaitMs, priority: 'secondary' },
     );
     const byId = new Map<Id, Item>();
     for (const raw of envelope.data) {
@@ -811,6 +825,36 @@ function artistFilter(artist: string) {
   return { bool: { should: [match, credit] } };
 }
 
+/**
+ * One `dimensions_detail` axis filter: matches when any measurement's `field`
+ * falls in `bounds`, or when `field` is absent on the work and a `diameter`
+ * falls in `bounds`. Both bounds stay in one `range` because
+ * `dimensions_detail` is a non-nested object array, where separate ranges
+ * could satisfy `gte` and `lte` from different measurements.
+ */
+function dimensionFilter(
+  axis: 'height' | 'width',
+  from: number | undefined,
+  to: number | undefined,
+) {
+  const field = `dimensions_detail.${axis}`;
+  const bounds = definedOnly({ gte: from, lte: to });
+  return {
+    bool: {
+      should: [
+        { range: { [field]: bounds } },
+        {
+          bool: {
+            must: [{ range: { 'dimensions_detail.diameter': bounds } }],
+            must_not: [{ exists: { field } }],
+          },
+        },
+      ],
+      minimum_should_match: 1,
+    },
+  };
+}
+
 /** Required clauses besides the artist name. Missing fields are handled in must_not. */
 function artworkFilters(params: ArtworkSearchParams): unknown[] {
   const filter: unknown[] = [];
@@ -835,6 +879,12 @@ function artworkFilters(params: ArtworkSearchParams): unknown[] {
     filter.push({
       range: { fiscal_year: definedOnly({ gte: params.acquired_from, lte: params.acquired_to }) },
     });
+  }
+  if (params.height_from !== undefined || params.height_to !== undefined) {
+    filter.push(dimensionFilter('height', params.height_from, params.height_to));
+  }
+  if (params.width_from !== undefined || params.width_to !== undefined) {
+    filter.push(dimensionFilter('width', params.width_from, params.width_to));
   }
   // A negative-only text query also matches records without the searched field.
   if (params.provenance === 'recorded' || params.provenance_text) filter.push(HAS_PROVENANCE);
@@ -961,6 +1011,7 @@ function toArtworkSummary(raw: RawArtwork, iiifUrl: string): ArtworkSummary {
       date_start: plausibleYear(raw.date_start),
       date_end: plausibleYear(raw.date_end),
       medium: nonEmpty(raw.medium_display),
+      dimensions: nonEmpty(raw.dimensions),
       artwork_type: nonEmpty(raw.artwork_type_title),
       department: nonEmpty(raw.department_title),
       place_of_origin: nonEmpty(raw.place_of_origin),
@@ -1004,7 +1055,6 @@ function toArtworkDetail(raw: RawArtwork, iiifUrl: string): ArtworkDetail {
       alt_titles: altTitles.length > 0 ? altTitles : undefined,
       artist_names: names,
       date_qualifier: nonEmpty(raw.date_qualifier_title),
-      dimensions: nonEmpty(raw.dimensions),
       inscriptions: htmlField(raw.inscriptions, 'keep'),
       credit_line: nonEmpty(raw.credit_line),
       copyright_notice: nonEmpty(raw.copyright_notice),

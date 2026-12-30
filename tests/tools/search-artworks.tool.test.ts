@@ -12,6 +12,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchArtworks } from '@/mcp-server/tools/definitions/search-artworks.tool.js';
+import { SEARCH_PREFERENCE } from '@/services/aic/aic-client.js';
 import { disposeAicService } from '@/services/aic/aic-service.js';
 import { VOCABULARY_FILTERS, WINDOW_NOTICE } from '@/services/aic/aic-text.js';
 import {
@@ -28,6 +29,7 @@ import {
   urlOfCall,
 } from '../fixtures/aic-service-kit.js';
 import {
+  asLines,
   errorOf,
   fieldOf,
   HOSTILE_INLINE,
@@ -35,6 +37,7 @@ import {
   HOSTILE_INLINE_TEXT,
   hasNoUnsafeCharacters,
   installAicService,
+  MULTI_LINE_VALUES,
   recoveryFor,
   structuredOf,
   type ToolRun,
@@ -76,12 +79,18 @@ interface SearchRun {
 type FetchFake = ReturnType<typeof scriptedFetch>;
 
 const FIELDS =
-  'id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail';
+  'id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,dimensions,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail';
 
 const PAGE_BOUND_RECOVERY =
   'Only the first 1,000 matches of a search are reachable. Narrow artic_search_artworks with filters such as department, artwork_type, or year_from, using values from artic_lookup_vocabulary, and start again at page 1.';
 const YEAR_RANGE_RECOVERY =
   'Set year_from at or below year_to and acquired_from at or below acquired_to; use negative years for BCE, for example year_from -500.';
+const DIMENSION_RANGE_RECOVERY =
+  'Set height_from at or below height_to and width_from at or below width_to, in whole centimetres.';
+const HEIGHT_EXCLUSION = 'Works with no structured height or diameter are excluded.';
+const WIDTH_EXCLUSION = 'Works with no structured width or diameter are excluded.';
+const BOTH_DIMENSIONS_EXCLUSION =
+  'Works missing a structured height or width (with diameter counting when either is absent) are excluded.';
 const ACQUIRED_EXCLUSION =
   'Works with no recorded acquisition fiscal year are excluded; list them with acquisition_year "unrecorded" and no acquired_from or acquired_to.';
 const SHORTENED_84_OF_12 =
@@ -136,7 +145,12 @@ describe('artic_search_artworks request', () => {
   it('sends only paging and the field allowlist for an empty search', async () => {
     const fetchFake = emptyResults();
     const out = structuredOf<SearchRun>(await search());
-    expect(bodyOf(fetchFake)).toEqual({ page: 1, limit: 10, fields: FIELDS });
+    expect(bodyOf(fetchFake)).toEqual({
+      page: 1,
+      limit: 10,
+      fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
+    });
     expect(out.sort_applied).toBe('popularity');
   });
 
@@ -270,6 +284,10 @@ describe('artic_search_artworks request', () => {
         'year_to',
         'acquired_from',
         'acquired_to',
+        'height_from',
+        'height_to',
+        'width_from',
+        'width_to',
         'facets',
         'sort',
       ].map((name, index) => [name, index % 2 === 0 ? '' : '   ']),
@@ -507,6 +525,7 @@ describe('artic_search_artworks request', () => {
       page: 1,
       limit: 10,
       fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
     };
     expect(new URL(urlOfCall(fetchFake)).searchParams.get('params')).toBe(JSON.stringify(expected));
   });
@@ -529,6 +548,7 @@ describe('artic_search_artworks request', () => {
       page: 1,
       limit: 10,
       fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
     };
     expect(new URL(urlOfCall(fetchFake)).searchParams.get('params')).toBe(JSON.stringify(expected));
   });
@@ -975,6 +995,7 @@ describe('artic_search_artworks request', () => {
         page: 2,
         limit: 1,
         fields: FIELDS,
+        preference: SEARCH_PREFERENCE,
         query: { bool: { filter: [clause] } },
         aggs: { gallery: { terms: { field: 'gallery_title.keyword', size: 15 } } },
       });
@@ -1059,7 +1080,12 @@ describe('artic_search_artworks acquisition_year', () => {
   it.each(['', '   '])('treats a blank %j as an omitted filter', async (acquisition_year) => {
     const fetchFake = emptyResults();
     expect((await search({ acquisition_year })).isError).toBeUndefined();
-    expect(bodyOf(fetchFake)).toEqual({ page: 1, limit: 10, fields: FIELDS });
+    expect(bodyOf(fetchFake)).toEqual({
+      page: 1,
+      limit: 10,
+      fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
+    });
   });
 
   it.each([
@@ -1319,7 +1345,12 @@ describe('artic_search_artworks provenance', () => {
   it.each(['', '   '])('reads a blank %j as unset', async (provenance) => {
     const fetchFake = emptyResults();
     expect((await search({ provenance })).isError).toBeUndefined();
-    expect(bodyOf(fetchFake)).toEqual({ page: 1, limit: 10, fields: FIELDS });
+    expect(bodyOf(fetchFake)).toEqual({
+      page: 1,
+      limit: 10,
+      fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
+    });
   });
 
   it('says the filter reads presence, not completeness, and what acquired years still leave out', () => {
@@ -1356,6 +1387,15 @@ describe('artic_search_artworks validation', () => {
     ['acquired_to past 2100', { acquired_to: 2101 }, 'acquired_to'],
     ['a fractional acquired_from', { acquired_from: 1933.5 }, 'acquired_from'],
     ['a zero-padded acquired_to string', { acquired_to: '01945' }, 'acquired_to'],
+    ['height_from 0', { height_from: 0 }, 'height_from'],
+    ['a negative height_to', { height_to: -5 }, 'height_to'],
+    ['a fractional height_from', { height_from: 20.5 }, 'height_from'],
+    ['a spelled zero width_from', { width_from: '0' }, 'width_from'],
+    ['a negative spelled width_to', { width_to: '-10' }, 'width_to'],
+    ['a fractional spelled width_from', { width_from: '12.5' }, 'width_from'],
+    ['a zero-padded height_from string', { height_from: '0100' }, 'height_from'],
+    ['a scientific-notation width_to string', { width_to: '1e2' }, 'width_to'],
+    ['a non-numeric height_to string', { height_to: 'tall' }, 'height_to'],
     ['an upper-case has_image string', { has_image: 'TRUE' }, 'has_image'],
     ['a has_sound string that is not true or false', { has_sound: 'yes' }, 'has_sound'],
     ['a 201-character query', { query: 'x'.repeat(201) }, 'query'],
@@ -1463,7 +1503,12 @@ describe('artic_search_artworks query text', () => {
   it('reads a blank query as unset', async () => {
     const fetchFake = emptyResults();
     const out = structuredOf<SearchRun>(await search({ query: '   ' }));
-    expect(bodyOf(fetchFake)).toEqual({ page: 1, limit: 10, fields: FIELDS });
+    expect(bodyOf(fetchFake)).toEqual({
+      page: 1,
+      limit: 10,
+      fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
+    });
     expect(out).toMatchObject({ sort_applied: 'popularity', notice: 'No artworks matched.' });
   });
 
@@ -1607,6 +1652,133 @@ describe('artic_search_artworks window and range guards', () => {
     expect((await search({ acquired_from: 1942, acquired_to: 1942 })).isError).toBeUndefined();
     expect(filtersOf(fetchFake, 0)).toEqual([{ range: { fiscal_year: { gte: 1879, lte: 2100 } } }]);
     expect(filtersOf(fetchFake, 1)).toEqual([{ range: { fiscal_year: { gte: 1942, lte: 1942 } } }]);
+  });
+
+  it.each([
+    [
+      'height_from above height_to',
+      { height_from: 200, height_to: 100 },
+      'height_from 200 is greater than height_to 100',
+    ],
+    [
+      'width_from above width_to',
+      { width_from: 500, width_to: 400 },
+      'width_from 500 is greater than width_to 400',
+    ],
+    [
+      'spelled reversed height bounds',
+      { height_from: '300', height_to: ' 20 ' },
+      'height_from 300 is greater than height_to 20',
+    ],
+  ])(
+    'fails %s as invalid_dimension_range before calling upstream',
+    async (_name, input, message) => {
+      const fetchFake = emptyResults();
+      const result = await search(input);
+      const error = errorOf(result);
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe('invalid_dimension_range');
+      expect(error.data.recovery?.hint).toBe(DIMENSION_RANGE_RECOVERY);
+      expect(error.message).toContain(message);
+      expect(textOf(result)).toContain(`Recovery: ${DIMENSION_RANGE_RECOVERY}`);
+      expect(fetchFake).not.toHaveBeenCalled();
+    },
+  );
+
+  it('declares invalid_dimension_range as a non-retryable caller-input notice', () => {
+    expect(
+      searchArtworks.errors?.find((entry) => entry.reason === 'invalid_dimension_range'),
+    ).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      retryable: false,
+      severity: 'notice',
+      recovery: DIMENSION_RANGE_RECOVERY,
+    });
+  });
+
+  it('reports the window before the dimension range when both are violated', async () => {
+    emptyResults();
+    const error = errorOf(await search({ page: 101, limit: 10, height_from: 300, height_to: 20 }));
+    expect(error.data.reason).toBe('page_beyond_window');
+  });
+
+  it('accepts equal, spelled, and large archive-scale dimension bounds', async () => {
+    const fetchFake = installAicService(
+      scriptedFetch(
+        jsonResponder(searchEnvelope([], 0)),
+        jsonResponder(searchEnvelope([], 0)),
+        jsonResponder(searchEnvelope([], 0)),
+      ),
+    );
+    expect((await search({ height_from: 100, height_to: 100 })).isError).toBeUndefined();
+    expect(
+      (await search({ height_from: ' 1 ', width_from: '248412', width_to: '248412' })).isError,
+    ).toBeUndefined();
+    expect((await search({ width_to: Number.MAX_SAFE_INTEGER })).isError).toBeUndefined();
+    expect(filtersOf(fetchFake, 0)).toEqual([
+      {
+        bool: {
+          should: [
+            { range: { 'dimensions_detail.height': { gte: 100, lte: 100 } } },
+            {
+              bool: {
+                must: [{ range: { 'dimensions_detail.diameter': { gte: 100, lte: 100 } } }],
+                must_not: [{ exists: { field: 'dimensions_detail.height' } }],
+              },
+            },
+          ],
+          minimum_should_match: 1,
+        },
+      },
+    ]);
+    expect(filtersOf(fetchFake, 1)).toEqual([
+      {
+        bool: {
+          should: [
+            { range: { 'dimensions_detail.height': { gte: 1 } } },
+            {
+              bool: {
+                must: [{ range: { 'dimensions_detail.diameter': { gte: 1 } } }],
+                must_not: [{ exists: { field: 'dimensions_detail.height' } }],
+              },
+            },
+          ],
+          minimum_should_match: 1,
+        },
+      },
+      {
+        bool: {
+          should: [
+            { range: { 'dimensions_detail.width': { gte: 248412, lte: 248412 } } },
+            {
+              bool: {
+                must: [{ range: { 'dimensions_detail.diameter': { gte: 248412, lte: 248412 } } }],
+                must_not: [{ exists: { field: 'dimensions_detail.width' } }],
+              },
+            },
+          ],
+          minimum_should_match: 1,
+        },
+      },
+    ]);
+    expect(filtersOf(fetchFake, 2)).toEqual([
+      {
+        bool: {
+          should: [
+            { range: { 'dimensions_detail.width': { lte: Number.MAX_SAFE_INTEGER } } },
+            {
+              bool: {
+                must: [
+                  { range: { 'dimensions_detail.diameter': { lte: Number.MAX_SAFE_INTEGER } } },
+                ],
+                must_not: [{ exists: { field: 'dimensions_detail.width' } }],
+              },
+            },
+          ],
+          minimum_should_match: 1,
+        },
+      },
+    ]);
   });
 
   it('reports the window before the year range when both are violated', async () => {
@@ -2101,6 +2273,126 @@ describe('artic_search_artworks zero-hit guidance', () => {
       `No artworks matched. ${ACQUIRED_EXCLUSION}`,
     );
   });
+
+  describe('dimension filters notices and descriptions', () => {
+    it.each([
+      ['height_from only', { height_from: 300 }, HEIGHT_EXCLUSION],
+      ['height_to only', { height_to: 20 }, HEIGHT_EXCLUSION],
+      ['both height bounds', { height_from: 18, height_to: 22 }, HEIGHT_EXCLUSION],
+      ['width_from only', { width_from: 500 }, WIDTH_EXCLUSION],
+      ['width_to only', { width_to: 50 }, WIDTH_EXCLUSION],
+      ['both width bounds', { width_from: 100, width_to: 110 }, WIDTH_EXCLUSION],
+      ['height and width together', { height_from: 100, width_to: 110 }, BOTH_DIMENSIONS_EXCLUSION],
+    ])(
+      'emits one non-repetitive exclusion notice on hits for %s',
+      async (_name, input, expected) => {
+        serve(searchEnvelope(rows(2), 2));
+        const result = await search(input);
+        expect(structuredOf<SearchRun>(result).notice).toBe(expected);
+        expect(contentText(result)).toContain(`> ${expected}`);
+      },
+    );
+
+    it('attaches the exclusion notice after paging and limit: 0 notices with facets', async () => {
+      serve(
+        searchEnvelope([], 23, {
+          aggregations: {
+            artwork_type: { buckets: [{ key: 'Painting', doc_count: 7 }], sum_other_doc_count: 0 },
+          },
+        }),
+      );
+      const countsOnly = await search({
+        on_view_only: true,
+        height_from: 300,
+        limit: 0,
+        facets: ['artwork_type'],
+      });
+      expect(structuredOf<SearchRun>(countsOnly)).toMatchObject({
+        totalCount: 23,
+        shown: 0,
+        facets: { artwork_type: [{ value: 'Painting', count: 7 }] },
+        notice: `Counts only (limit 0); set limit between 1 and 100 to list the matching artworks. ${HEIGHT_EXCLUSION}`,
+      });
+      expect(contentText(countsOnly)).toContain('Painting (7)');
+      expect(contentText(countsOnly)).toContain(HEIGHT_EXCLUSION);
+
+      serve(searchEnvelope(rows(2), 26));
+      const paged = await search({
+        height_from: 100,
+        height_to: 110,
+        width_from: 100,
+        width_to: 110,
+        limit: 2,
+      });
+      expect(structuredOf<SearchRun>(paged).notice).toBe(
+        `More matches: call again with page 2. ${BOTH_DIMENSIONS_EXCLUSION}`,
+      );
+    });
+
+    it.each([
+      [
+        'height only',
+        { height_from: 300 },
+        `No artworks matched. Widen or omit height_from/height_to; indexed values are whole centimetres rounded down. ${HEIGHT_EXCLUSION}`,
+      ],
+      [
+        'width only',
+        { width_to: 5 },
+        `No artworks matched. Widen or omit width_from/width_to; indexed values are whole centimetres rounded down. ${WIDTH_EXCLUSION}`,
+      ],
+      [
+        'height and width',
+        { height_from: 300, width_from: 500 },
+        `No artworks matched. Widen or omit height_from/height_to and width_from/width_to; indexed values are whole centimetres rounded down. ${BOTH_DIMENSIONS_EXCLUSION}`,
+      ],
+    ])(
+      'gives zero-hit widening guidance and exclusion notice on both surfaces for %s',
+      async (_name, input, expected) => {
+        emptyResults();
+        const result = await search(input);
+        expect(structuredOf<SearchRun>(result).notice).toBe(expected);
+        expect(contentText(result)).toContain(`> ${expected}`);
+      },
+    );
+
+    it('documents whole-cm rounding, diameter fallback, multi-measurement matching, and optional dimensions in schemas', () => {
+      const inputSchema = z.toJSONSchema(searchArtworks.input, { io: 'input' }) as {
+        properties?: Record<string, Record<string, unknown>>;
+      };
+      for (const name of ['height_from', 'height_to', 'width_from', 'width_to'] as const) {
+        const prop = inputSchema.properties?.[name];
+        expect(prop).toMatchObject({
+          type: 'integer',
+          exclusiveMinimum: 0,
+          maximum: Number.MAX_SAFE_INTEGER,
+        });
+        const desc = String(prop?.description ?? '');
+        expect(desc).toMatch(/whole centimetres/i);
+        expect(desc).toMatch(/20\.3 cm/);
+        expect(desc).toMatch(/diameter/i);
+        expect(desc).toMatch(/dimensions/);
+      }
+      expect(searchArtworks.description).toMatch(/height and width/i);
+      expect(searchArtworks.enrichment?.notice?.description).toMatch(/size filters/i);
+      const outputSchema = z.toJSONSchema(searchArtworks.output);
+      expect(outputSchema).toMatchObject({
+        properties: {
+          artworks: {
+            items: {
+              properties: {
+                dimensions: { type: 'string', description: 'Dimensions as catalogued.' },
+              },
+            },
+          },
+        },
+      });
+      expect(outputSchema).not.toMatchObject({
+        properties: {
+          artworks: { items: { required: expect.arrayContaining(['dimensions']) } },
+        },
+      });
+    });
+  });
 });
 
 // --- Rows and facets ------------------------------------------------------------------------
@@ -2120,6 +2412,7 @@ describe('artic_search_artworks rows', () => {
       date_start: 1890,
       date_end: 1890,
       medium: 'Oil on canvas',
+      dimensions: '10 x 10 cm',
       artwork_type: 'Painting',
       department: 'Painting and Sculpture of Europe',
       place_of_origin: 'France',
@@ -2204,7 +2497,40 @@ describe('artic_search_artworks rows', () => {
     expect(text).toContain('- **Reference number:** not recorded\n');
     expect(text).toContain('**Public domain:** no · **On view:** no');
     expect(text).not.toContain('Acquisition fiscal year');
+    expect(text).not.toContain('**Dimensions:**');
     expect(text).not.toMatch(/undefined|null|NaN/);
+  });
+
+  it('carries dimensions on search rows on both surfaces, preserving multiline breaks via inlineSafe', async () => {
+    serve(
+      searchEnvelope(
+        [
+          artworkRecord(25743, {
+            title: 'The Adoration of the Magi',
+            dimensions: 'Diam.: 104.2 cm (41 in.); Framed: Diam.: 127 cm (50 in.)',
+          }),
+          artworkRecord(105203, {
+            title: 'Triptych Window from the Coonley Playhouse, Riverside, Illinois',
+            dimensions: MULTI_LINE_VALUES.dimensions,
+          }),
+          artworkRecord(146989, { title: 'Clown Torture', dimensions: null }),
+        ],
+        3,
+      ),
+    );
+    const result = await search();
+    const [round, triptych, missing] = structuredOf<SearchRun>(result).artworks;
+    expect(round?.dimensions).toBe('Diam.: 104.2 cm (41 in.); Framed: Diam.: 127 cm (50 in.)');
+    expect(triptych?.dimensions).toBe(MULTI_LINE_VALUES.dimensions);
+    expect(missing).not.toHaveProperty('dimensions');
+    const text = textOf(result);
+    expect(text.match(/\*\*Dimensions:\*\*/g)).toHaveLength(2);
+    expect(text).toContain(
+      '- **Dimensions:** Diam.: 104.2 cm (41 in.); Framed: Diam.: 127 cm (50 in.)\n',
+    );
+    expect(markdownBlocks(text)).toContainEqual(
+      bulletItem(`Dimensions: ${asLines(MULTI_LINE_VALUES.dimensions)}`),
+    );
   });
 
   it('carries the accession number and acquisition fiscal year on both surfaces, omitting an unrecorded year', async () => {
@@ -2546,6 +2872,7 @@ describe('artic_search_artworks format', () => {
             title: 'Study&#13;&#10;# Injected title &lt;x&gt; [y]',
             artist_display: HOSTILE_INLINE,
             medium_display: HOSTILE_INLINE,
+            dimensions: HOSTILE_INLINE,
             artwork_type_title: HOSTILE_INLINE,
             department_title: HOSTILE_INLINE,
             place_of_origin: HOSTILE_INLINE,
@@ -2566,6 +2893,7 @@ describe('artic_search_artworks format', () => {
     expect(text).toContain(`- **Artist:** ${HOSTILE_INLINE_RENDERED} · artist_id 900`);
     expect(text).toContain(`- **Date:** ${HOSTILE_INLINE_RENDERED} · start 1890 · end 1890`);
     expect(text).toContain(`- **Medium:** ${HOSTILE_INLINE_RENDERED}`);
+    expect(text).toContain(`- **Dimensions:** ${HOSTILE_INLINE_RENDERED}`);
     expect(text).toContain(`- **Type:** ${HOSTILE_INLINE_RENDERED}`);
     expect(text).toContain(`- **Department:** ${HOSTILE_INLINE_RENDERED}`);
     expect(text).toContain(`- **Place of origin:** ${HOSTILE_INLINE_RENDERED}`);
@@ -2585,6 +2913,7 @@ describe('artic_search_artworks format', () => {
       `Artist: ${HOSTILE_INLINE_TEXT} · artist_id 900`,
       `Date: ${HOSTILE_INLINE_TEXT} · start 1890 · end 1890`,
       `Medium: ${HOSTILE_INLINE_TEXT}`,
+      `Dimensions: ${HOSTILE_INLINE_TEXT}`,
       `Public domain: yes · On view: no · Gallery: ${HOSTILE_INLINE_TEXT}`,
       `Image alt text: ${HOSTILE_INLINE_TEXT}`,
     ]) {
@@ -2597,6 +2926,7 @@ describe('artic_search_artworks format', () => {
     expect(row?.title).toBe('Study\n# Injected title <x> [y]');
     expect(row?.artist_display).toBe(HOSTILE_INLINE);
     expect(row?.medium).toBe(HOSTILE_INLINE);
+    expect(row?.dimensions).toBe(HOSTILE_INLINE);
     expect(fieldOf<{ alt_text: string }>(row, 'image').alt_text).toBe(HOSTILE_INLINE);
     expect(structuredOf<SearchRun>(result).license_text).toBe(
       'License one\r\n# Fake heading\r\n\r\nLicense three',
@@ -2687,6 +3017,7 @@ describe('artic_search_artworks upstream failures', () => {
       ['page_beyond_window', JsonRpcErrorCode.ValidationError],
       ['invalid_year_range', JsonRpcErrorCode.ValidationError],
       ['conflicting_acquisition_year', JsonRpcErrorCode.ValidationError],
+      ['invalid_dimension_range', JsonRpcErrorCode.ValidationError],
       ['rate_limited', JsonRpcErrorCode.RateLimited],
       ['request_blocked', JsonRpcErrorCode.Forbidden],
       ['upstream_rejected_query', JsonRpcErrorCode.InternalError],
@@ -2737,7 +3068,7 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
     for (const artwork of out.artworks) expect(text).toContain(`(id ${artwork.id})`);
     const sent = searchCallOf(fetchFake);
     expect(sent.method).toBe('POST');
-    expect(getBytes(fetchFake)).toBe(2345);
+    expect(getBytes(fetchFake)).toBe(2389);
     expect(sent.body).toMatchObject({ q: LONG_SEARCH.query, limit: 12 });
     expect(Object.keys(sent.body.aggs as object)).toHaveLength(7);
   });
@@ -2753,6 +3084,10 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
     acquired_from: 1900,
     acquired_to: 1995,
     acquisition_year: 'recorded',
+    height_from: 100,
+    height_to: 300,
+    width_from: 100,
+    width_to: 500,
     provenance: 'unrecorded',
     has_sound: true,
     has_image: true,
@@ -2837,7 +3172,10 @@ describe('artic_search_artworks past the 2,048-byte GET limit', () => {
         scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([], total)))),
       );
       const result = await search(wideSearch(7));
-      expect(searchCallOf(fetchFake).body).toMatchObject({ limit: 0 });
+      const sent = searchCallOf(fetchFake);
+      expect(
+        sent.body.limit ?? JSON.parse(new URL(sent.url).searchParams.get('params') ?? '{}').limit,
+      ).toBe(0);
       if (total === 0) {
         expect(structuredOf<SearchRun>(result)).toMatchObject({ totalCount: 0, artworks: [] });
         expect(contentText(result)).toContain('No artworks matched');

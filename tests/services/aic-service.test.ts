@@ -11,10 +11,13 @@ import { JsonRpcErrorCode, McpError, rateLimited } from '@cyanheads/mcp-ts-core/
 import { createMockContext, type MockContextLogger } from '@cyanheads/mcp-ts-core/testing';
 import { createPacer, logger, type Pacer } from '@cyanheads/mcp-ts-core/utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VocabularySchema } from '@/services/aic/types.js';
+import { AicClient, SEARCH_PREFERENCE, TTL_MS } from '@/services/aic/aic-client.js';
+import { LINKED_LOAD_MAX_WAIT_MS } from '@/services/aic/aic-service.js';
+import { PagedSearchSchema, VocabularySchema } from '@/services/aic/types.js';
 import {
   API_ORIGIN,
   artworkParams,
+  barrier,
   behindFirewall,
   byIdsResponder,
   createTestService,
@@ -809,7 +812,17 @@ describe('AicService request boundary', () => {
   });
 
   it('builds search params only from the fixed top-level key allowlist', async () => {
-    const allowed = new Set(['q', 'query', 'sort', 'page', 'limit', 'fields', 'aggs']);
+    const allowed = new Set([
+      'q',
+      'query',
+      'sort',
+      'page',
+      'from',
+      'limit',
+      'fields',
+      'aggs',
+      'preference',
+    ]);
     const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
     const ctx = makeCtx();
     await service.searchArtworks(
@@ -884,6 +897,7 @@ describe('AicService ranking text', () => {
         page: 1,
         limit: 10,
         fields: expect.any(String),
+        preference: SEARCH_PREFERENCE,
       }),
     ],
     [
@@ -896,6 +910,7 @@ describe('AicService ranking text', () => {
         page: 1,
         limit: 10,
         fields: expect.any(String),
+        preference: SEARCH_PREFERENCE,
       }),
     ],
     [
@@ -910,6 +925,7 @@ describe('AicService ranking text', () => {
         page: 1,
         limit: 10,
         fields: expect.any(String),
+        preference: SEARCH_PREFERENCE,
       }),
     ],
     [
@@ -921,6 +937,7 @@ describe('AicService ranking text', () => {
         page: 1,
         limit: 5,
         fields: expect.any(String),
+        preference: SEARCH_PREFERENCE,
       }),
     ],
   ] as const;
@@ -1075,6 +1092,106 @@ describe('AicService ranking text', () => {
       });
     });
   });
+
+  describe('curly double quotes and guillemets', () => {
+    it.each(endpoints)(
+      '%s normalizes curly double quotes and guillemets to match straight quotes in must and q',
+      async (_name, _path, call, rest) => {
+        const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+        for (const query of ['“blue vase”', '«blue vase»', '„blue vase“', '„blue vase”']) {
+          await call(service, query);
+        }
+        expect(fetch).toHaveBeenCalledTimes(1);
+        expect(searchBodyOf(urlOfCall(fetch))).toEqual({ q: 'blue vase', ...rest('"blue vase"') });
+      },
+    );
+
+    it.each(endpoints)(
+      '%s omits q for curly-quoted digits and hex colors while keeping the straight-quoted phrase',
+      async (_name, _path, call, rest) => {
+        const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+        await call(service, '“1884”');
+        await call(service, '“#facade”');
+        expect(searchBodyOf(urlOfCall(fetch, 0))).toEqual(rest('"1884"'));
+        expect(searchBodyOf(urlOfCall(fetch, 1))).toEqual(rest('"#facade"'));
+      },
+    );
+
+    it.each(endpoints)(
+      '%s keeps stop words inside curly-quoted phrases and strips them outside on every-field searches',
+      async (name, _path, call, rest) => {
+        const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+        await call(service, '“the blue vase” of the');
+        const must = name === 'searchAgents' ? '"the blue vase" of the' : '"the blue vase"';
+        expect(searchBodyOf(urlOfCall(fetch))).toEqual({
+          q: 'the blue vase of the',
+          ...rest(must),
+        });
+      },
+    );
+
+    it('normalizes curly phrases in artwork provenance_text and exhibition_text filters', async () => {
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+      await service.searchArtworks(
+        artworkParams({
+          provenance_text: '“Paul Rosenberg, New York”',
+          exhibition_text: '«Museum of Modern Art»',
+        }),
+        ctx,
+      );
+      expect(searchBodyOf(urlOfCall(fetch)).query).toEqual({
+        bool: {
+          filter: [
+            { exists: { field: 'provenance_text' } },
+            {
+              simple_query_string: {
+                fields: ['provenance_text'],
+                query: '"Paul Rosenberg, New York"',
+                default_operator: 'and',
+              },
+            },
+            { exists: { field: 'exhibition_history' } },
+            {
+              simple_query_string: {
+                fields: ['exhibition_history'],
+                query: '"Museum of Modern Art"',
+                default_operator: 'and',
+              },
+            },
+          ],
+        },
+      });
+    });
+
+    it('handles nested quotes, trailing backslashes, inch marks, and empty curly pairs safely', async () => {
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+      await service.searchArtworks(artworkParams({ query: '"portrait of a “young” man"' }), ctx);
+      await service.searchArtworks(artworkParams({ query: '“portrait of a "young" man”' }), ctx);
+      await service.searchArtworks(artworkParams({ query: '“foo\\” the bar' }), ctx);
+      await service.searchArtworks(artworkParams({ query: '6” x 8”' }), ctx);
+      await service.searchArtworks(artworkParams({ query: '“   ” monet' }), ctx);
+      expect(searchBodyOf(urlOfCall(fetch, 0))).toMatchObject({
+        q: 'portrait of a “young” man',
+        query: { bool: { must: [sqs('"portrait of a “young” man"')] } },
+      });
+      expect(searchBodyOf(urlOfCall(fetch, 1))).toMatchObject({
+        q: 'portrait of a young man',
+        query: { bool: { must: [sqs('"portrait of a  young  man"')] } },
+      });
+      expect(searchBodyOf(urlOfCall(fetch, 2))).toMatchObject({
+        q: 'foo\\ the bar',
+        query: { bool: { must: [sqs('"foo\\ " bar')] } },
+      });
+      expect(searchBodyOf(urlOfCall(fetch, 3))).toMatchObject({
+        q: 'x',
+        query: { bool: { must: [sqs('6” x 8”')] } },
+      });
+      expect(searchBodyOf(urlOfCall(fetch, 4))).toMatchObject({
+        q: '“ ” monet',
+        query: { bool: { must: [sqs('monet')] } },
+      });
+    });
+  });
 });
 
 // --- GET query-string limit -------------------------------------------------------------
@@ -1109,6 +1226,7 @@ describe('AicService GET query-string limit', () => {
     page: 1,
     limit: 10,
     fields: expect.any(String),
+    preference: SEARCH_PREFERENCE,
   });
 
   it('sends a search with exactly 2,048 bytes of query string as GET', async () => {
@@ -1230,6 +1348,185 @@ describe('AicService GET query-string limit', () => {
     }
     expect(fetch.mock.calls.flatMap(([url]) => idsOf(url))).toEqual(ids);
     expect(result.missing_ids).toEqual(ids);
+  });
+
+  describe('shard preference across GET, POST, split POST, aggregation, and cache keys', () => {
+    it('uses a short constant preference without a leading underscore', () => {
+      expect(SEARCH_PREFERENCE).toBe('aic');
+      expect(SEARCH_PREFERENCE.startsWith('_')).toBe(false);
+    });
+
+    it('sends preference on GET, POST, and limit: 0 aggregations', async () => {
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder));
+      await service.searchArtworks(artworkParams({ query: 'water' }), ctx);
+      await service.searchArtworks(
+        artworkParams({ query: 'water lilies '.repeat(200).trim() }),
+        ctx,
+      );
+      await service.aggregate('department_title.keyword', { public_domain_only: false }, ctx);
+      expect(searchCallOf(fetch, 0)).toMatchObject({
+        method: 'GET',
+        body: { preference: SEARCH_PREFERENCE },
+      });
+      expect(searchCallOf(fetch, 1)).toMatchObject({
+        method: 'POST',
+        body: { preference: SEARCH_PREFERENCE },
+      });
+      expect(searchCallOf(fetch, 2)).toMatchObject({
+        method: 'GET',
+        body: { limit: 0, preference: SEARCH_PREFERENCE },
+      });
+    });
+
+    it('places preference in URL params rather than post.body on split /artworks/search POST', async () => {
+      const facets = [
+        'department',
+        'artwork_type',
+        'style',
+        'subject',
+        'classification',
+        'material',
+        'technique',
+        'theme',
+        'place_of_origin',
+        'gallery',
+        'artist',
+      ] as const;
+      const aggregations = Object.fromEntries(
+        facets.map((name) => [name, { buckets: [], sum_other_doc_count: 0 }]),
+      );
+      const { service, fetch } = createTestService(
+        scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([], 0, { aggregations })))),
+      );
+      await service.searchArtworks(
+        artworkParams({
+          department: 'Ä'.repeat(120),
+          artwork_type: 'Ä'.repeat(120),
+          style: 'Ä'.repeat(120),
+          subject: '水'.repeat(120),
+          classification: '水'.repeat(120),
+          material: '水'.repeat(120),
+          technique: '水'.repeat(120),
+          theme: '水'.repeat(120),
+          place_of_origin: '水'.repeat(120),
+          gallery: '水'.repeat(120),
+          artist: `水 and ${'水'.repeat(114)}`,
+          query: '水'.repeat(200),
+          facets: [...facets],
+          page: 84,
+          limit: 12,
+        }),
+        ctx,
+      );
+      const sent = searchCallOf(fetch);
+      expect(sent.method).toBe('POST');
+      expect(Buffer.byteLength(String(sent.init.body))).toBeLessThan(POST_BODY_LIMIT);
+      expect(queryStringBytes(sent.url)).toBeLessThanOrEqual(GET_QUERY_LIMIT);
+      expect(sent.body).not.toHaveProperty('preference');
+      expect(Object.keys(sent.body).sort()).toEqual(['q', 'query']);
+      expect(searchBodyOf(sent.url)).toMatchObject({
+        from: 996,
+        limit: 4,
+        fields: expect.stringContaining(',dimensions,'),
+        preference: SEARCH_PREFERENCE,
+      });
+    });
+
+    it('keeps split-POST URL options within 2,048 bytes with all 11 facets, sort, preference, and dimensions', async () => {
+      const facets = [
+        'department',
+        'artwork_type',
+        'style',
+        'subject',
+        'classification',
+        'material',
+        'technique',
+        'theme',
+        'place_of_origin',
+        'gallery',
+        'artist',
+      ] as const;
+      const aggregations = Object.fromEntries(
+        facets.map((name) => [name, { buckets: [], sum_other_doc_count: 0 }]),
+      );
+      const { service, fetch } = createTestService(
+        scriptedFetch(behindFirewall(jsonResponder(searchEnvelope([], 0, { aggregations })))),
+      );
+      await service.searchArtworks(
+        artworkParams({
+          department: 'Ä'.repeat(120),
+          artwork_type: 'Ä'.repeat(120),
+          style: 'Ä'.repeat(120),
+          subject: '水'.repeat(120),
+          classification: '水'.repeat(120),
+          material: '水'.repeat(120),
+          technique: '水'.repeat(120),
+          theme: '水'.repeat(120),
+          place_of_origin: '水'.repeat(120),
+          gallery: '水'.repeat(120),
+          artist: `水 and ${'水'.repeat(114)}`,
+          height_from: 100,
+          height_to: 300,
+          width_from: 100,
+          width_to: 500,
+          query: '水'.repeat(200),
+          facets: [...facets],
+          sort: 'acquired_desc',
+          page: 84,
+          limit: 12,
+        }),
+        ctx,
+      );
+      const sent = searchCallOf(fetch);
+      expect(sent.method).toBe('POST');
+      expect(Buffer.byteLength(String(sent.init.body))).toBeLessThan(POST_BODY_LIMIT);
+      expect(queryStringBytes(sent.url)).toBeLessThanOrEqual(GET_QUERY_LIMIT);
+      expect(searchBodyOf(sent.url)).toMatchObject({
+        from: 996,
+        limit: 4,
+        fields: expect.stringContaining(',dimensions,'),
+        preference: SEARCH_PREFERENCE,
+      });
+    });
+
+    it('includes preference in the search cache key and preserves an explicit caller preference', async () => {
+      const fetch = scriptedFetch(emptyResponder);
+      const client = new AicClient({
+        contact: TEST_CONTACT,
+        version: TEST_VERSION,
+        fetch,
+        pacer: createPacer({ name: 'aic-test-pref-cache' }),
+        retry: { baseDelayMs: 0 },
+      });
+      try {
+        await client.search(
+          '/sections/search',
+          { page: 1, limit: 10 },
+          PagedSearchSchema,
+          TTL_MS.search,
+          ctx,
+        );
+        await client.search(
+          '/sections/search',
+          { page: 1, limit: 10, preference: SEARCH_PREFERENCE },
+          PagedSearchSchema,
+          TTL_MS.search,
+          ctx,
+        );
+        await client.search(
+          '/sections/search',
+          { page: 1, limit: 10, preference: 'alt' },
+          PagedSearchSchema,
+          TTL_MS.search,
+          ctx,
+        );
+        expect(fetch).toHaveBeenCalledTimes(2);
+        expect(searchCallOf(fetch, 0).body.preference).toBe(SEARCH_PREFERENCE);
+        expect(searchCallOf(fetch, 1).body.preference).toBe('alt');
+      } finally {
+        client.dispose();
+      }
+    });
   });
 });
 
@@ -2419,6 +2716,262 @@ describe('AicService pacer', () => {
     service.dispose();
     expect(pacer.dispose).toHaveBeenCalledTimes(1);
   });
+
+  describe('secondary-priority queue isolation', () => {
+    it('exports LINKED_LOAD_MAX_WAIT_MS as 12 seconds', () => {
+      expect(LINKED_LOAD_MAX_WAIT_MS).toBe(12_000);
+    });
+
+    it('runs concurrent secondary calls in parallel without delay when burst slots are open', async () => {
+      const fetch = scriptedFetch(barrier(4)(emptyResponder));
+      const { service } = createTestService(fetch, { productionPacer: true });
+      try {
+        await Promise.all([
+          service.getSounds([soundUuid(1)], makeCtx()),
+          service.getSections([1], makeCtx()),
+          service.getTexts([textUuid(1)], makeCtx()),
+          service.getImageWidths([imageUuid(1)], makeCtx()),
+        ]);
+        expect(fetch).toHaveBeenCalledTimes(4);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it('lets required primary calls overtake queued secondary calls under burst exhaustion', async () => {
+      vi.useFakeTimers();
+      const order: string[] = [];
+      const fetch = scriptedFetch((url, init) => {
+        order.push(new URL(url).pathname);
+        return emptyResponder(url, init);
+      });
+      const { service } = createTestService(fetch, { productionPacer: true });
+      try {
+        // Exhaust the 5-start burst at t = 0.
+        await Promise.all([1, 2, 3, 4, 5].map((id) => service.getArtworks([id], [], makeCtx())));
+        order.length = 0;
+
+        // Queue 6 secondary calls while the burst window is full; at most 1 parks in the pacer.
+        const secondaries = [
+          service.getSounds([soundUuid(1)], makeCtx()),
+          service.getSounds([soundUuid(2)], makeCtx()),
+          service.getSections([1], makeCtx()),
+          service.getSections([2], makeCtx()),
+          service.getTexts([textUuid(1)], makeCtx()),
+          service.getTexts([textUuid(2)], makeCtx()),
+        ];
+
+        // Required primary calls arrive after the secondary burst and must run on the next window.
+        const primaries = [
+          service.searchArtworks(artworkParams({ query: 'p1' }), makeCtx()),
+          service.searchArtworks(artworkParams({ query: 'p2' }), makeCtx()),
+          service.searchArtworks(artworkParams({ query: 'p3' }), makeCtx()),
+          service.searchArtworks(artworkParams({ query: 'p4' }), makeCtx()),
+        ];
+
+        await vi.advanceTimersByTimeAsync(6_000);
+        await Promise.all(primaries);
+        // On the 6s window, all 4 primaries dispatched alongside the single parked secondary.
+        expect(order.filter((p) => p === '/api/v1/artworks/search')).toHaveLength(4);
+        expect(order).toHaveLength(5);
+
+        // Remaining secondaries drain on subsequent windows.
+        await vi.advanceTimersByTimeAsync(6_000);
+        await Promise.all(secondaries);
+        expect(order).toHaveLength(10);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it('holds secondary calls behind a 429 cooldown so primaries dispatch first and 9s widths shed immediately', async () => {
+      vi.useFakeTimers();
+      const order: string[] = [];
+      let first = true;
+      const fetch = scriptedFetch((url, init) => {
+        const path = new URL(url).pathname;
+        order.push(path);
+        if (first) {
+          first = false;
+          return jsonResponder({}, 429)(url, init);
+        }
+        return emptyResponder(url, init);
+      });
+      const { service } = createTestService(fetch, {
+        productionPacer: true,
+        retry: { baseDelayMs: 0, maxRetries: 0 },
+      });
+      try {
+        // Trigger a 10s cooldown on the pacer.
+        await rejection(service.searchArtworks(artworkParams({ query: 'trigger' }), makeCtx()));
+        order.length = 0;
+
+        // 9s image widths cannot outlast the 10s cooldown and shed immediately without retrying.
+        const widthError = await rejection(service.getImageWidths([imageUuid(1)], makeCtx()));
+        expect(widthError.code).toBe(JsonRpcErrorCode.RateLimited);
+        expect(widthError.data).toMatchObject({ reason: 'rate_limited', retryAfter: 10 });
+        expect(order).toEqual([]);
+
+        // 12s linked sound queues in #secondaryQueue behind the cooldown.
+        const sound = service.getSounds([soundUuid(1)], makeCtx());
+        // A primary arriving later enters the pacer directly and dispatches before the queued secondary.
+        await vi.advanceTimersByTimeAsync(2_000);
+        const primary = service.searchArtworks(artworkParams({ query: 'after' }), makeCtx());
+
+        await vi.advanceTimersByTimeAsync(7_999);
+        expect(order).toEqual([]);
+        await vi.advanceTimersByTimeAsync(1);
+        await Promise.all([primary, sound]);
+        expect(order).toEqual(['/api/v1/artworks/search', '/api/v1/sounds/search']);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it('wakes a queued 12s secondary call once a 10s cooldown ends even with no primary traffic', async () => {
+      vi.useFakeTimers();
+      const { service, fetch } = createTestService(
+        scriptedFetch(jsonResponder({}, 429), emptyResponder),
+        { productionPacer: true, retry: { baseDelayMs: 0, maxRetries: 0 } },
+      );
+      try {
+        await rejection(service.searchArtworks(artworkParams({ query: 'trigger' }), makeCtx()));
+        const sound = service.getSounds([soundUuid(1)], makeCtx());
+        await vi.advanceTimersByTimeAsync(9_999);
+        expect(fetch).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(1);
+        await sound;
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it('sheds queued secondary waiters on maxWaitMs without retrying and cancels immediately on ctx.signal', async () => {
+      vi.useFakeTimers();
+      const pacer = createPacer({ name: 'aic-test-sec-budget', minStartGapMs: 11_000 });
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder), { pacer });
+      try {
+        await service.searchArtworks(artworkParams({ query: 'seed' }), makeCtx());
+        // First secondary parks in pacer (waits 11s <= 12s).
+        const parked = service.getSounds([soundUuid(1)], makeCtx());
+        // Second secondary waits in #secondaryQueue with a 9s budget and sheds at 9s.
+        const shed = rejection(service.getImageWidths([imageUuid(1)], makeCtx()));
+        // Third secondary waits in #secondaryQueue and is cancelled by its caller at 1s.
+        const controller = new AbortController();
+        const cancelReason = new DOMException('caller cancelled', 'AbortError');
+        const cancelled = rejectionOf(
+          service.getTexts([textUuid(1)], createMockContext({ signal: controller.signal })),
+        );
+
+        await vi.advanceTimersByTimeAsync(1_000);
+        controller.abort(cancelReason);
+        expect(await cancelled).toBe(cancelReason);
+
+        await vi.advanceTimersByTimeAsync(8_000);
+        const shedError = await shed;
+        expect(shedError.code).toBe(JsonRpcErrorCode.RateLimited);
+        expect(shedError.data).toMatchObject({ reason: 'rate_limited' });
+        expect(shedError.cause).toBeInstanceOf(McpError);
+        expect((shedError.cause as McpError).data).toMatchObject({ reason: 'pacer_shed' });
+
+        await vi.advanceTimersByTimeAsync(2_000);
+        await parked;
+        // Only seed + parked ran; neither the shed nor the cancelled secondary hit fetch.
+        expect(fetch).toHaveBeenCalledTimes(2);
+      } finally {
+        service.dispose();
+      }
+    });
+
+    it('rejects queued secondary waiters with RequestCancelled on dispose', async () => {
+      vi.useFakeTimers();
+      const pacer = createPacer({ name: 'aic-test-sec-dispose', minStartGapMs: 10_000 });
+      const { service, fetch } = createTestService(scriptedFetch(emptyResponder), { pacer });
+      await service.searchArtworks(artworkParams({ query: 'seed' }), makeCtx());
+      const parked = rejection(service.getSounds([soundUuid(1)], makeCtx()));
+      const queued = rejection(service.getSections([1], makeCtx()));
+      service.dispose();
+      expect((await parked).code).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect((await queued).code).toBe(JsonRpcErrorCode.RequestCancelled);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('forwards maxWaitMs and priority from getByIds across chunks', async () => {
+      vi.useFakeTimers();
+      const order: string[] = [];
+      const pacer = createPacer({ name: 'aic-test-getbyids-limits', minStartGapMs: 5_000 });
+      const fetch = scriptedFetch((url, init) => {
+        order.push(new URL(url).pathname);
+        return jsonResponder(envelope([]))(url, init);
+      });
+      const client = new AicClient({
+        contact: TEST_CONTACT,
+        version: TEST_VERSION,
+        fetch,
+        pacer,
+        retry: { baseDelayMs: 0 },
+      });
+      try {
+        // Seed one start so subsequent calls must queue.
+        await client.getByIds('/artworks', [1], 'id', makeCtx());
+        order.length = 0;
+
+        // Park one secondary in pacer, then queue a secondary getByIds behind it.
+        const parked = client.getByIds('/artworks', [2], 'id', makeCtx(), {
+          maxWaitMs: 12_000,
+          priority: 'secondary',
+        });
+        const secondaryByIds = client.getByIds('/events', [10], 'id', makeCtx(), {
+          maxWaitMs: 4_000,
+          priority: 'secondary',
+        });
+        // Primary arrives and overtakes the queued secondary getByIds.
+        const primary = client.getByIds('/agents', [99], 'id', makeCtx());
+
+        // secondaryByIds has maxWaitMs: 4_000 so it sheds before the 5s slot opens.
+        const shed = rejection(secondaryByIds);
+        await vi.advanceTimersByTimeAsync(4_000);
+        expect((await shed).data).toMatchObject({ reason: 'rate_limited' });
+
+        await vi.advanceTimersByTimeAsync(6_000);
+        await Promise.all([parked, primary]);
+        expect(order).toEqual(['/api/v1/artworks', '/api/v1/agents']);
+      } finally {
+        client.dispose();
+      }
+    });
+
+    it('preserves maxWaitMs and priority while clipping deadlineMs on subsequent getByIds chunks', async () => {
+      vi.useFakeTimers();
+      const pacer = createPacer({ name: 'aic-test-getbyids-chunks', minStartGapMs: 4_000 });
+      const fetch = scriptedFetch(jsonResponder(envelope([])));
+      const client = new AicClient({
+        contact: TEST_CONTACT,
+        version: TEST_VERSION,
+        fetch,
+        pacer,
+        retry: { baseDelayMs: 0, deadlineMs: 10_000 },
+      });
+      try {
+        const wideFields = `${'id,'.repeat(120)}title`;
+        const multiChunkIds = idsOfWidth(16);
+        // Chunk 1 starts immediately (t=0); chunk 2 waits 4s (within maxWaitMs 3_500? No -> sheds!).
+        const shed = rejection(
+          client.getByIds('/events', multiChunkIds, wideFields, makeCtx(), {
+            maxWaitMs: 3_500,
+            priority: 'secondary',
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(4_000);
+        const error = await shed;
+        expect(error.data).toMatchObject({ reason: 'rate_limited' });
+        expect(fetch).toHaveBeenCalledTimes(1);
+      } finally {
+        client.dispose();
+      }
+    });
+  });
 });
 
 // --- Byte ceiling ------------------------------------------------------------------------
@@ -2687,6 +3240,7 @@ describe('AicService.searchArtworks', () => {
       page: 1,
       limit: 10,
       fields: expect.stringContaining('id,title,main_reference_number,fiscal_year,artist_display'),
+      preference: SEARCH_PREFERENCE,
     });
     expect(result.sort_applied).toBe('popularity');
   });
@@ -2694,7 +3248,7 @@ describe('AicService.searchArtworks', () => {
   it('requests exactly the documented field allowlist', async () => {
     const { body } = await run({});
     expect(body.fields).toBe(
-      'id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail',
+      'id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,dimensions,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail',
     );
   });
 
@@ -3091,6 +3645,201 @@ describe('AicService.searchArtworks', () => {
     expect(body.query).toEqual({ bool: { filter: [{ range: { fiscal_year: bounds } }] } });
   });
 
+  describe('height and width filters', () => {
+    const axisClause = (axis: 'height' | 'width', bounds: Record<string, number>) => ({
+      bool: {
+        should: [
+          { range: { [`dimensions_detail.${axis}`]: bounds } },
+          {
+            bool: {
+              must: [{ range: { 'dimensions_detail.diameter': bounds } }],
+              must_not: [{ exists: { field: `dimensions_detail.${axis}` } }],
+            },
+          },
+        ],
+        minimum_should_match: 1,
+      },
+    });
+
+    it.each([
+      [{ height_from: 300 }, [axisClause('height', { gte: 300 })]],
+      [{ height_to: 20 }, [axisClause('height', { lte: 20 })]],
+      [{ height_from: 18, height_to: 22 }, [axisClause('height', { gte: 18, lte: 22 })]],
+      [{ width_from: 500 }, [axisClause('width', { gte: 500 })]],
+      [{ width_to: 150 }, [axisClause('width', { lte: 150 })]],
+      [{ width_from: 100, width_to: 110 }, [axisClause('width', { gte: 100, lte: 110 })]],
+      [
+        { height_from: 100, height_to: 110, width_from: 100, width_to: 110 },
+        [axisClause('height', { gte: 100, lte: 110 }), axisClause('width', { gte: 100, lte: 110 })],
+      ],
+    ])(
+      'builds combined single-range clauses with diameter fallback for %j',
+      async (size, expected) => {
+        const { body } = await run(size);
+        expect(body.query).toEqual({ bool: { filter: expected } });
+      },
+    );
+
+    it('applies size filters alongside other filters, facets, and limit: 0', async () => {
+      const { body } = await run({
+        artwork_type: 'Painting',
+        on_view_only: true,
+        height_from: 300,
+        limit: 0,
+        facets: ['artwork_type'],
+      });
+      expect(body).toMatchObject({
+        limit: 0,
+        query: {
+          bool: {
+            filter: [
+              {
+                term: {
+                  'artwork_type_title.keyword': { value: 'Painting', case_insensitive: true },
+                },
+              },
+              axisClause('height', { gte: 300 }),
+              { term: { is_on_view: true } },
+            ],
+          },
+        },
+        aggs: { artwork_type: { terms: { field: 'artwork_type_title.keyword', size: 15 } } },
+      });
+    });
+
+    /**
+     * Evaluates Elasticsearch's non-nested `object` array semantics on
+     * `dimensions_detail` clauses: each sub-field flattens to the array of
+     * non-null numbers across measurements, and a single `range` checks that
+     * one number satisfies both `gte` and `lte` simultaneously.
+     */
+    const evalDimClause = (
+      clause: unknown,
+      details: readonly Record<string, number | null | undefined>[] | null | undefined,
+    ): boolean => {
+      const fieldValues = (field: string): number[] => {
+        const key = field.replace(/^dimensions_detail\./, '');
+        return (details ?? []).flatMap((entry) =>
+          typeof entry[key] === 'number' ? [entry[key]] : [],
+        );
+      };
+      const entries = Object.entries(clause as Record<string, unknown>);
+      const [kind, spec] = entries[0] ?? [];
+      if (entries.length !== 1 || !spec || typeof spec !== 'object') {
+        throw new Error(`Unsupported clause ${JSON.stringify(clause)}`);
+      }
+      if (kind === 'exists') {
+        const { field } = spec as { field: string };
+        return fieldValues(field).length > 0;
+      }
+      if (kind === 'range') {
+        const rangeEntries = Object.entries(spec as Record<string, { gte?: number; lte?: number }>);
+        const entry = rangeEntries[0];
+        if (rangeEntries.length !== 1 || !entry) {
+          throw new Error(`Unsupported range ${JSON.stringify(clause)}`);
+        }
+        const [field, bounds] = entry;
+        return fieldValues(field).some(
+          (value) =>
+            (bounds.gte === undefined || value >= bounds.gte) &&
+            (bounds.lte === undefined || value <= bounds.lte),
+        );
+      }
+      if (kind === 'bool') {
+        const {
+          must,
+          must_not: mustNot,
+          should,
+          minimum_should_match: minShould,
+        } = spec as {
+          must?: unknown[];
+          must_not?: unknown[];
+          should?: unknown[];
+          minimum_should_match?: number;
+        };
+        if (must && !must.every((inner) => evalDimClause(inner, details))) return false;
+        if (mustNot?.some((inner) => evalDimClause(inner, details))) return false;
+        if (should) {
+          const matched = should.filter((inner) => evalDimClause(inner, details)).length;
+          const required = minShould ?? (must || mustNot ? 0 : 1);
+          if (matched < required) return false;
+        }
+        return true;
+      }
+      throw new Error(`Unsupported clause ${JSON.stringify(clause)}`);
+    };
+
+    const RECORDS = [
+      // 61616: unframed 15x24, framed 25x35 (multi-measurement rectangular work)
+      {
+        id: 61616,
+        dimensions_detail: [
+          { height: 15, width: 24, diameter: null },
+          { height: 25, width: 35, diameter: null },
+        ],
+      },
+      // 25743: round painting with diameter only (unframed 104, framed 127)
+      {
+        id: 25743,
+        dimensions_detail: [
+          { height: null, width: null, diameter: 104 },
+          { height: null, width: null, diameter: 127 },
+        ],
+      },
+      // 6581: plate with height 2, diameter 24, no width (3D vessel)
+      { id: 6581, dimensions_detail: [{ height: 2, width: null, diameter: 24 }] },
+      // 145316: work with explicit height, width, and diameter
+      { id: 145316, dimensions_detail: [{ height: 40, width: 30, diameter: 20 }] },
+      // 146989 / 999999: unstructured dimensions
+      { id: 146989, dimensions_detail: [] },
+      { id: 999999, dimensions_detail: null },
+    ];
+
+    const idsMatching = async (params: Parameters<typeof run>[0]) => {
+      const query = (await run(params)).body.query as { bool?: { filter?: unknown[] } } | undefined;
+      const filter = query?.bool?.filter ?? [];
+      return RECORDS.filter((record) =>
+        filter.every((clause) => evalDimClause(clause, record.dimensions_detail)),
+      ).map(({ id }) => id);
+    };
+
+    it.each([
+      [
+        'height 18..22 excludes 61616 (15 and 25 must not combine across measurements)',
+        { height_from: 18, height_to: 22 },
+        [],
+      ],
+      [
+        'height 100..110 + width 100..110 matches round work 25743 via diameter',
+        { height_from: 100, height_to: 110, width_from: 100, width_to: 110 },
+        [25743],
+      ],
+      [
+        'height 20..30 matches 61616 (framed 25) and excludes vessel 6581 (height 2, diameter 24)',
+        { height_from: 20, height_to: 30 },
+        [61616],
+      ],
+      [
+        'width 20..30 matches 61616 (24), plate 6581 via diameter fallback (24), and 145316 (30)',
+        { width_from: 20, width_to: 30 },
+        [61616, 6581, 145316],
+      ],
+      [
+        'width 18..22 excludes 145316 whose width is 30 even though diameter is 20',
+        { width_from: 18, width_to: 22 },
+        [],
+      ],
+      [
+        'height 14..16 + width 34..36 matches 61616 across unframed/framed measurements',
+        { height_from: 14, height_to: 16, width_from: 34, width_to: 36 },
+        [61616],
+      ],
+      ['unfiltered includes unstructured works', {}, [61616, 25743, 6581, 145316, 146989, 999999]],
+    ] as const)('%s', async (_name, params, expectedIds) => {
+      expect(await idsMatching(params)).toEqual(expectedIds);
+    });
+  });
+
   it('ANDs the fiscal_year range with the query, the year span, and every other filter', async () => {
     const { body } = await run({
       query: 'portrait',
@@ -3130,6 +3879,7 @@ describe('AicService.searchArtworks', () => {
         page: 1,
         limit: 10,
         fields: expect.any(String),
+        preference: SEARCH_PREFERENCE,
       });
       expect(bare.result.sort_applied).toBe(sort);
 
@@ -3402,6 +4152,7 @@ describe('AicService.searchArtworks', () => {
         date_start: 1890,
         date_end: 1890,
         medium: 'Oil on canvas',
+        dimensions: '10 x 10 cm',
         artwork_type: 'Painting',
         department: 'Painting and Sculpture of Europe',
         place_of_origin: 'France',
@@ -3473,6 +4224,7 @@ describe('AicService.searchArtworks', () => {
           artist_id: null,
           date_display: '  ',
           medium_display: null,
+          dimensions: '  ',
           place_of_origin: '',
           gallery_title: '',
           image_id: '',
@@ -3486,6 +4238,7 @@ describe('AicService.searchArtworks', () => {
         'artist_id',
         'date_display',
         'medium',
+        'dimensions',
         'place_of_origin',
         'gallery',
         'image',
@@ -3570,8 +4323,10 @@ describe('AicService.searchArtworks', () => {
 
     it('keeps other upstream text exactly as received, line breaks included', async () => {
       const display = 'Test Artist\r\nFrench, 1840-1900\r\n[bracketed] <tagged>';
-      const artwork = await one(artworkRecord(1, { artist_display: display }));
+      const dims = 'Center panel: 89.5 × 109.2 cm\nTwo side panels: 91.4 × 19.7 cm &amp; frame';
+      const artwork = await one(artworkRecord(1, { artist_display: display, dimensions: dims }));
       expect(artwork?.artist_display).toBe(display);
+      expect(artwork?.dimensions).toBe(dims);
     });
   });
 });
@@ -4022,6 +4777,7 @@ describe('AicService.getSounds', () => {
       query: { bool: { filter: [{ terms: { id: [soundUuid(2), soundUuid(1)] } }] } },
       limit: 2,
       fields: 'id,title,type,content',
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -4128,6 +4884,7 @@ describe('AicService.getSections', () => {
       query: { bool: { filter: [{ terms: { id: [36741370056, 421375] } }] } },
       limit: 2,
       fields: 'id,title,web_url,publication_title',
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -4244,6 +5001,7 @@ describe('AicService.getTexts', () => {
       query: { bool: { filter: [{ terms: { id: [textUuid(2), textUuid(1)] } }] } },
       limit: 2,
       fields: 'id,title,type,content',
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -4315,6 +5073,7 @@ describe('AicService.getImageWidths', () => {
       query: { bool: { filter: [{ terms: { id: [imageUuid(2), imageUuid(1)] } }] } },
       limit: 2,
       fields: 'id,width',
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -4564,6 +5323,7 @@ describe('AicService agents', () => {
             },
           },
         },
+        preference: SEARCH_PREFERENCE,
       });
     });
 
@@ -5056,6 +5816,28 @@ describe('AicService.searchExhibitions', () => {
     expect(result.exhibitions[0]?.is_featured).toBe(false);
     expect(result.exhibitions[1]).not.toHaveProperty('is_featured');
   });
+
+  it('requests document_ids, cleans and deduplicates them in exhibition order, and keeps them off Exhibition rows', async () => {
+    const u1 = textUuid(1);
+    const u2 = textUuid(2);
+    const { result, body } = await run(
+      {},
+      jsonResponder(
+        searchEnvelope([
+          exhibitionRecord(6362, { document_ids: [u1, '', '  ', null, 42, u2, u1] }),
+          exhibitionRecord(8965, { document_ids: [] }),
+          { id: 9000, title: 'Sparse show' },
+        ]),
+      ),
+    );
+    expect(String(body.fields).split(',')).toContain('document_ids');
+    expect(result.document_ids.get(6362)).toEqual([u1, u2]);
+    expect(result.document_ids.get(8965)).toEqual([]);
+    expect(result.document_ids.get(9000)).toEqual([]);
+    for (const exhibition of result.exhibitions) {
+      expect(exhibition).not.toHaveProperty('document_ids');
+    }
+  });
 });
 
 // --- Mobile sounds -----------------------------------------------------------------------------------------------------
@@ -5078,6 +5860,7 @@ describe('AicService.searchMobileSounds', () => {
       page: 2,
       limit: 5,
       fields: 'id,title,web_url,transcript',
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -5136,6 +5919,7 @@ describe('AicService.aggregate', () => {
     expect(searchBodyOf(urlOfCall(fetch))).toEqual({
       limit: 0,
       aggs: { v: { terms: { field: 'style_titles.keyword', size: 10000 } } },
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -5152,6 +5936,7 @@ describe('AicService.aggregate', () => {
       limit: 0,
       query: { bool: { filter: [{ term: { is_public_domain: true } }] } },
       aggs: { v: { terms: { field: 'style_titles.keyword', size: 10000, include: '.*[iI].*' } } },
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -5222,14 +6007,14 @@ describe('AicService search paging', () => {
       'searchArtworks',
       (service, paging) => service.searchArtworks(artworkParams(paging), ctx),
       (paging) =>
-        `{${paging},"fields":"id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail"}`,
+        `{${paging},"fields":"id,title,main_reference_number,fiscal_year,artist_display,artist_id,publishing_verification_level,date_display,date_start,date_end,medium_display,dimensions,artwork_type_title,department_title,place_of_origin,is_public_domain,is_on_view,gallery_title,image_id,thumbnail","preference":"aic"}`,
     ],
     [
       'searchAgents',
       (service, paging) =>
         service.searchAgents({ artists_only: false, query: 'monet', ...paging }, ctx),
       (paging) =>
-        `{"q":"monet","query":{"bool":{"must":[{"simple_query_string":{"query":"monet","fields":["title","alt_titles","sort_title"],"default_operator":"and"}}]}},${paging},"fields":"id,title,sort_title,alt_titles,is_artist,agent_type_title,birth_date,death_date,description,ulan_id"}`,
+        `{"q":"monet","query":{"bool":{"must":[{"simple_query_string":{"query":"monet","fields":["title","alt_titles","sort_title"],"default_operator":"and"}}]}},${paging},"fields":"id,title,sort_title,alt_titles,is_artist,agent_type_title,birth_date,death_date,description,ulan_id","preference":"aic"}`,
     ],
     [
       'searchExhibitions',
@@ -5239,13 +6024,13 @@ describe('AicService search paging', () => {
           ctx,
         ),
       (paging) =>
-        `{"sort":[{"aic_start_at":{"order":"desc"}}],${paging},"fields":"id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artwork_titles,artist_ids,is_featured"}`,
+        `{"sort":[{"aic_start_at":{"order":"desc"}}],${paging},"fields":"id,title,status,aic_start_at,aic_end_at,gallery_id,gallery_title,short_description,web_url,image_id,image_url,artwork_ids,artwork_titles,artist_ids,is_featured,document_ids","preference":"aic"}`,
     ],
     [
       'searchMobileSounds',
       (service, paging) => service.searchMobileSounds({ query: 'monet', ...paging }, ctx),
       (paging) =>
-        `{"q":"monet","query":{"bool":{"must":[{"simple_query_string":{"query":"monet","default_operator":"and"}}]}},${paging},"fields":"id,title,web_url,transcript"}`,
+        `{"q":"monet","query":{"bool":{"must":[{"simple_query_string":{"query":"monet","default_operator":"and"}}]}},${paging},"fields":"id,title,web_url,transcript","preference":"aic"}`,
     ],
   ];
 

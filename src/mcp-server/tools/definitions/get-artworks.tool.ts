@@ -49,7 +49,6 @@ const ArtworkRecordSchema = z
         'Credited names in artist_ids order. Omitted when names cannot be paired with every id. The display credit can use another order.',
       ),
     date_qualifier: z.string().optional().describe('What the date marks, such as Made or Printed.'),
-    dimensions: z.string().optional().describe('Dimensions as catalogued.'),
     inscriptions: z
       .string()
       .optional()
@@ -193,7 +192,6 @@ function recordLines(artwork: ArtworkRecord): string[] {
   }
   if (artwork.date_qualifier)
     lines.push(`- **Date qualifier:** ${inlineSafe(artwork.date_qualifier)}`);
-  if (artwork.dimensions) lines.push(`- **Dimensions:** ${inlineSafe(artwork.dimensions)}`);
   if (artwork.credit_line) lines.push(`- **Credit line:** ${inlineSafe(artwork.credit_line)}`);
   if (artwork.copyright_notice) {
     lines.push(`- **Copyright notice:** ${inlineSafe(artwork.copyright_notice)}`);

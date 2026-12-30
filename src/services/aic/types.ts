@@ -191,6 +191,7 @@ export interface RawExhibition {
   artist_ids?: number[] | null;
   artwork_ids?: unknown[] | null;
   artwork_titles?: unknown[] | null;
+  document_ids?: string[] | null;
   gallery_title?: string | null;
   id: number;
   image_id?: string | null;
@@ -249,6 +250,7 @@ export interface ArtworkSummary {
   date_end?: number;
   date_start?: number;
   department?: string;
+  dimensions?: string;
   gallery?: string;
   id: number;
   image?: ArtworkImage;
@@ -296,7 +298,6 @@ export interface ArtworkDetail extends ArtworkSummary {
   credit_line?: string;
   date_qualifier?: string;
   description?: string;
-  dimensions?: string;
   edition?: string;
   exhibition_history?: string;
   inscriptions?: string;
@@ -378,11 +379,20 @@ export interface ArtistWorkStats {
   sample_works: SampleWork[];
 }
 
+/** A scanned exhibition catalogue or checklist linked from `/texts`. */
+export interface ExhibitionDocument {
+  id: string;
+  title: string;
+  url: string;
+}
+
 export interface Exhibition {
   artist_ids: number[];
   artwork_count: number;
   /** Museum order. Titles appear only when requested and paired at the original index. */
   artworks: { id: number; title?: string }[];
+  /** Scanned catalogues and checklists linked from `/texts`; absent when none loaded. */
+  documents?: ExhibitionDocument[];
   end?: string;
   gallery?: string;
   id: number;
