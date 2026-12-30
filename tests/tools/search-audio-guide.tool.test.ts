@@ -13,6 +13,7 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { searchAudioGuide } from '@/mcp-server/tools/definitions/search-audio-guide.tool.js';
+import { SEARCH_PREFERENCE } from '@/services/aic/aic-client.js';
 import { disposeAicService } from '@/services/aic/aic-service.js';
 import { WINDOW_NOTICE } from '@/services/aic/aic-text.js';
 import {
@@ -130,6 +131,7 @@ describe('artic_search_audio_guide request', () => {
       page: 1,
       limit: 2,
       fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -194,6 +196,7 @@ describe('artic_search_audio_guide request', () => {
       page: 1,
       limit: 2,
       fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
     });
   });
 
@@ -207,6 +210,7 @@ describe('artic_search_audio_guide request', () => {
       page: 1,
       limit: 2,
       fields: FIELDS,
+      preference: SEARCH_PREFERENCE,
     });
   });
 });

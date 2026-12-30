@@ -8,7 +8,9 @@
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
 import { describe, expect, it } from 'vitest';
+import { rankingParam, simpleQuery } from '@/services/aic/aic-query.js';
 import {
+  articleWebUrl,
   artistCreditPattern,
   artistMatchText,
   artworkIdItem,
@@ -37,6 +39,7 @@ import {
   listInput,
   manifestUrl,
   nonEmpty,
+  normalizePhraseQuotes,
   numberInput,
   numericIdItem,
   pageInfo,
@@ -1556,6 +1559,7 @@ describe('iiifImageId', () => {
 describe('constructed URLs', () => {
   it('builds web, manifest, image, and info URLs', () => {
     expect(artworkWebUrl(27992)).toBe('https://www.artic.edu/artworks/27992');
+    expect(articleWebUrl(105)).toBe('https://www.artic.edu/articles/105');
     expect(manifestUrl(27992)).toBe('https://api.artic.edu/api/v1/artworks/27992/manifest.json');
     expect(iiifImageUrl(IIIF, 'abc', 843)).toBe(`${IIIF}/abc/full/843,/0/default.jpg`);
     expect(iiifImageUrl(IIIF, 'abc', 1686)).toBe(`${IIIF}/abc/full/1686,/0/default.jpg`);
@@ -1703,6 +1707,156 @@ describe('buildImage', () => {
       width: 0,
       height: 0,
     });
+  });
+});
+
+describe('normalizePhraseQuotes', () => {
+  it.each([
+    ['“blue vase”', '"blue vase"'],
+    ['«blue vase»', '"blue vase"'],
+    ['„blue vase“', '"blue vase"'],
+    ['„blue vase”', '"blue vase"'],
+    ['“foo” “bar”', '"foo" "bar"'],
+    ['„a“ „b”', '"a" "b"'],
+    ['„a“ “b”', '"a" "b"'],
+    ['“a””', '"a"”'],
+  ])('normalizes matched typographic phrase %j to %j', (input, expected) => {
+    expect(normalizePhraseQuotes(input)).toBe(expected);
+  });
+
+  it.each([
+    ['“portrait of a "young" man”', '"portrait of a  young  man"'],
+    ['«a "b" c»', '"a  b  c"'],
+    ['“6" Square”', '"6  Square"'],
+    ['“foo “bar” baz”', '"foo “bar” baz"'],
+    ['“foo “bar”', '“foo "bar"'],
+    ['“a «b” c»', '"a «b" c»'],
+    ['“a «b” c «d» e»', '"a «b" c "d" e»'],
+    ['«a “b» c «d» e”', '"a “b" c "d" e”'],
+    ['“a «b» c”', '"a «b» c"'],
+    ['“a «b» c «d» e”', '"a «b» c «d» e"'],
+    ['“x” “a «b» c «d» e”', '"x" "a «b» c «d» e"'],
+    ['«a “b” c»', '"a “b” c"'],
+  ])('handles nested and mixed quotes in %j -> %j', (input, expected) => {
+    expect(normalizePhraseQuotes(input)).toBe(expected);
+  });
+
+  it.each([
+    '"portrait of a “young” man"',
+    '"27” monitor"',
+    '"27” monitor',
+    '"a \\" “b”"',
+    '"   " monet',
+    '“portrait "portrait of a “young” man"',
+    '«foo "a “b” c"',
+    '“a "b \\" “c”" d',
+    '“a "b “c”',
+    '“x "a “b" c”',
+  ])('leaves straight-quoted segment %j verbatim', (input) => {
+    expect(normalizePhraseQuotes(input)).toBe(input);
+  });
+
+  it('normalizes typographic pairs outside a straight-quoted segment after an unclosed opener', () => {
+    expect(normalizePhraseQuotes('“a "b «c» d" “e”')).toBe('“a "b «c» d" "e"');
+    expect(normalizePhraseQuotes('“x “a "b” c "d “e” f"')).toBe('“x "a  b" c "d “e” f"');
+    expect(normalizePhraseQuotes('“x “"” "foo “bar”"')).toBe('“x “ ” "foo “bar”"');
+  });
+
+  it.each([
+    ['“foo\\” the bar', '"foo\\ " the bar', '"foo\\ " bar'],
+    ['“foo\\\\” the bar', '"foo\\\\" the bar', '"foo\\\\" bar'],
+    ['“foo\\\\\\” the bar', '"foo\\\\\\ " the bar', '"foo\\\\\\ " bar'],
+  ])(
+    'guards trailing backslashes in %j -> %j (withoutStopWords: %j)',
+    (input, normalized, wosw) => {
+      expect(normalizePhraseQuotes(input)).toBe(normalized);
+      expect(withoutStopWords(normalized)).toBe(wosw);
+    },
+  );
+
+  it.each([
+    '“blue vase',
+    'blue vase”',
+    '«blue',
+    'blue»',
+    '6” x 8”',
+    '6″ x 8″',
+    '10”',
+    'Cow’s Skull',
+    '‘blue vase’',
+  ])('leaves unpaired, inch/prime, and single-quote text %j untouched', (input) => {
+    expect(normalizePhraseQuotes(input)).toBe(input);
+  });
+
+  it('keeps empty and non-term pairs safe without wrapping or stranding straight quotes', () => {
+    for (const nonTerm of ['“”', '«»', '“   ”', '““””', '««»»', '“«»”', '“—”', '“\\”', '“&”']) {
+      expect(normalizePhraseQuotes(nonTerm)).toBe(nonTerm);
+      expect(classifyQuery(nonTerm)).toBe('no_terms');
+      expect(normalizePhraseQuotes(`${nonTerm} monet`)).toBe(`${nonTerm} monet`);
+      expect(withoutStopWords(normalizePhraseQuotes(`${nonTerm} monet`))).toBe('monet');
+    }
+    expect(normalizePhraseQuotes('“★”')).toBe('"★"');
+    expect(normalizePhraseQuotes('“"”')).toBe('“ ”');
+    expect(classifyQuery(normalizePhraseQuotes('“"”'))).toBe('no_terms');
+    expect(normalizePhraseQuotes('“"” monet')).toBe('“ ” monet');
+    expect(withoutStopWords(normalizePhraseQuotes('“"” monet'))).toBe('monet');
+    expect(normalizePhraseQuotes('«""» monet')).toBe('«  » monet');
+    expect(withoutStopWords(normalizePhraseQuotes('«""» monet'))).toBe('monet');
+    // Straight whitespace-only quotes remain untouched.
+    expect(withoutStopWords(normalizePhraseQuotes('"   " monet'))).toBe('"   " monet');
+  });
+
+  it('composes with rankingParam and simpleQuery across quote forms and stop words', () => {
+    for (const phrase of ['“blue vase”', '«blue vase»', '„blue vase“', '„blue vase”']) {
+      expect(rankingParam(phrase)).toEqual({ q: 'blue vase' });
+      expect(simpleQuery(phrase)).toEqual({
+        simple_query_string: { query: '"blue vase"', default_operator: 'and' },
+      });
+      expect(simpleQuery(phrase, ['provenance_text'])).toEqual({
+        simple_query_string: {
+          query: '"blue vase"',
+          fields: ['provenance_text'],
+          default_operator: 'and',
+        },
+      });
+    }
+    expect(rankingParam('“1884”')).toEqual({});
+    expect(rankingParam('“#facade”')).toEqual({});
+    expect(rankingParam('“portrait of a "young" man”')).toEqual({
+      q: 'portrait of a young man',
+    });
+    expect(simpleQuery('“the blue vase” of the')).toEqual({
+      simple_query_string: { query: '"the blue vase"', default_operator: 'and' },
+    });
+    expect(simpleQuery('“foo\\” the bar')).toEqual({
+      simple_query_string: { query: '"foo\\ " bar', default_operator: 'and' },
+    });
+  });
+
+  it.each([
+    ['unclosed “', (n: number) => '“'.repeat(n)],
+    ['unclosed „', (n: number) => '„'.repeat(n)],
+    ['unclosed «', (n: number) => '«'.repeat(n)],
+    ['alternating “«', (n: number) => '“«'.repeat(Math.ceil(n / 2))],
+    ['nested “...«...»', (n: number) => `${'“'.repeat(n / 2)}«${'»'.repeat(n / 2)}`],
+    ['deeply nested “...“...”...', (n: number) => `${'“'.repeat(n / 2)}${'”'.repeat(n / 2)}`],
+    ['many pairs', (n: number) => '“a” '.repeat(Math.ceil(n / 4))],
+    [
+      'interleaved overlap after many pairs',
+      (n: number) => {
+        const k = Math.max(1, Math.floor(n / 6));
+        return `“${'«'.repeat(k)}” ${'«a» '.repeat(k)}${'»'.repeat(k)}`;
+      },
+    ],
+    ['unclosed straight + curly', (n: number) => `"${'“a”'.repeat(Math.ceil(n / 3))}`],
+    [
+      'unclosed curly before many straight-quoted curly phrases',
+      (n: number) => `“${'"“a”" '.repeat(Math.ceil(n / 6))}`,
+    ],
+    ['one long line ending in a break', (n: number) => `${'§1 x'.repeat(Math.ceil(n / 4))}\ny`],
+    ['breaks throughout', (n: number) => '  \r\n'.repeat(Math.ceil(n / 4))],
+  ])('runs in linear time on %s', cpuTest, (_name, make) => {
+    expectLinearTime(make, normalizePhraseQuotes);
   });
 });
 

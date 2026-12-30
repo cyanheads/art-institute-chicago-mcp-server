@@ -9,6 +9,7 @@ import {
   internalError,
   McpError,
   rateLimited,
+  requestCancelled,
   serviceUnavailable,
   timeout,
   validationError,
@@ -33,6 +34,12 @@ const ATTEMPT_TIMEOUT_MS = 10_000;
 const MAX_GET_QUERY_BYTES = 2048;
 /** The first body size the museum refuses, measured in UTF-8 bytes. */
 export const POST_BODY_LIMIT = 8192;
+/**
+ * Constant Elasticsearch shard-routing preference sent on every search so pages
+ * of one query stay on the same shard copies. Omits any leading `_`, which
+ * Elasticsearch reserves for built-in routing directives.
+ */
+export const SEARCH_PREFERENCE = 'aic';
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -79,10 +86,21 @@ interface ExpectedBody<T> {
   schema: z.ZodType<T>;
 }
 
-/** How long one request may take, and how long any attempt of it may queue for a slot. */
-interface TimeLimits {
+/** How long one request may take, how long any attempt of it may queue, and whether it yields to required calls. */
+export interface TimeLimits {
   deadlineMs: number;
   maxWaitMs: number;
+  priority?: 'primary' | 'secondary';
+}
+
+/** One secondary attempt waiting outside the pacer so required primary calls can overtake it. */
+interface SecondaryWaiter {
+  readonly deadline: number;
+  onAbort?: (() => void) | undefined;
+  readonly reject: (reason: unknown) => void;
+  shedTimer?: ReturnType<typeof setTimeout> | undefined;
+  readonly signal: AbortSignal;
+  readonly start: (remainingMs: number) => void;
 }
 
 /** A request every concurrent caller of one URL shares until it settles. */
@@ -101,11 +119,16 @@ interface InFlight {
 /** All museum endpoints share the same pacer, deadlines and in-flight requests. */
 export class AicClient {
   readonly #cache: ResponseCache;
+  #cooldownTimer: ReturnType<typeof setTimeout> | undefined;
+  #disposed = false;
+  #draining = false;
   readonly #fetch: FetchFn;
   /** Requests in flight by cache key, so a concurrent caller joins one rather than sending its own. */
   readonly #inFlight = new Map<string, InFlight>();
   readonly #pacer: Pacer;
+  readonly #pacerWaiting = { primary: 0, secondary: 0 };
   readonly #retry: { baseDelayMs: number; deadlineMs: number; maxRetries: number };
+  readonly #secondaryQueue: SecondaryWaiter[] = [];
   readonly #userAgent: string;
 
   constructor(options: AicServiceOptions) {
@@ -127,6 +150,12 @@ export class AicClient {
 
   /** Release the pacer's timer and reject queued callers. */
   dispose(): void {
+    this.#disposed = true;
+    this.#clearCooldownTimer();
+    for (const waiter of this.#secondaryQueue.splice(0)) {
+      this.#detachSecondaryWaiter(waiter);
+      waiter.reject(requestCancelled('The aic pacer has been disposed.'));
+    }
     this.#pacer.dispose();
   }
 
@@ -146,7 +175,11 @@ export class AicClient {
     ctx: Context,
     limits: Partial<TimeLimits> = {},
   ): Promise<T> {
-    const json = searchJson(body);
+    const requestBody: Record<string, unknown> = {
+      ...body,
+      preference: body.preference ?? SEARCH_PREFERENCE,
+    };
+    const json = searchJson(requestBody);
     const params = { params: json };
     if (encodeQuery(params).length <= MAX_GET_QUERY_BYTES) {
       return this.request(path, params, schema, ttlMs, ctx, limits);
@@ -154,11 +187,11 @@ export class AicClient {
     const post = { url: `${API_BASE_URL}${path}`, body: json };
     /**
      * The API merges top-level URL parameters with the JSON body. Keep the query
-     * intact and move the projection, page and facets together when a wide
-     * artwork search fills the body. The full GET URL still keys the cache.
+     * intact and move the projection, page, facets, and shard preference together
+     * when a wide artwork search fills the body. The full GET URL still keys the cache.
      */
     if (path === '/artworks/search' && Buffer.byteLength(json) >= POST_BODY_LIMIT) {
-      const { query, q, ...options } = body;
+      const { query, q, ...options } = requestBody;
       const search = new URLSearchParams({ params: searchJson(options) }).toString();
       if (search.length <= MAX_GET_QUERY_BYTES) {
         post.url += `?${search}`;
@@ -182,8 +215,10 @@ export class AicClient {
     ids: readonly number[],
     fields: string,
     ctx: Context,
+    limits: Partial<TimeLimits> = {},
   ): Promise<{ envelope: IntIdListing; found: IntIdListing['data']; missing_ids: number[] }> {
     const startedAt = Date.now();
+    const budgetMs = limits.deadlineMs ?? this.#retry.deadlineMs;
     const [first, ...rest] = idChunks(ids, fields);
     const envelope = await this.request(
       path,
@@ -191,17 +226,18 @@ export class AicClient {
       IntIdListingSchema,
       TTL_MS.record,
       ctx,
+      limits,
     );
     const byId = new Map(envelope.data.map((raw) => [raw.id, raw]));
     for (const chunk of rest) {
-      const deadlineMs = Math.max(0, this.#retry.deadlineMs - (Date.now() - startedAt));
+      const deadlineMs = Math.max(0, budgetMs - (Date.now() - startedAt));
       const next = await this.request(
         path,
         { ids: chunk.join(','), fields },
         IntIdListingSchema,
         TTL_MS.record,
         ctx,
-        { deadlineMs },
+        { ...limits, deadlineMs },
       );
       for (const raw of next.data) byId.set(raw.id, raw);
     }
@@ -238,6 +274,7 @@ export class AicClient {
     {
       deadlineMs = this.#retry.deadlineMs,
       maxWaitMs = deadlineMs,
+      priority = 'primary',
       post,
     }: Partial<TimeLimits> & { post?: { url: string; body: string } } = {},
   ): Promise<T> {
@@ -263,7 +300,7 @@ export class AicClient {
     }
 
     const headers = { Accept: 'application/json', 'AIC-User-Agent': this.#userAgent };
-    const limits = { deadlineMs, maxWaitMs };
+    const limits: TimeLimits = { deadlineMs, maxWaitMs, priority };
     const controller = new AbortController();
     // Read before the retry loop arms its clock, so it never falls after the request's real deadline.
     const deadlineAt = Date.now() + deadlineMs;
@@ -384,17 +421,19 @@ export class AicClient {
     init: RequestInit,
     path: string,
     schema: z.ZodType<T>,
-    { deadlineMs, maxWaitMs }: TimeLimits,
+    { deadlineMs, maxWaitMs, priority = 'primary' }: TimeLimits,
     signal: AbortSignal,
     ctx: Context,
   ): Promise<FetchedBody<T>> {
     try {
       return await withRetry(
         (attempt) =>
-          this.#pacer.run(
-            (signal) =>
-              this.#attempt(target, init, { path, schema }, signal, attempt.remainingMs, ctx),
-            { signal: attempt.signal, maxWaitMs: Math.min(maxWaitMs, attempt.remainingMs) },
+          this.#pace(
+            (pacerSignal) =>
+              this.#attempt(target, init, { path, schema }, pacerSignal, attempt.remainingMs, ctx),
+            attempt.signal,
+            Math.min(maxWaitMs, attempt.remainingMs),
+            priority,
           ),
         {
           operation: `AicService ${path}`,
@@ -416,6 +455,190 @@ export class AicClient {
         );
       }
       throw error;
+    }
+  }
+
+  /**
+   * Priority gate in front of `#pacer`: primary calls always enter directly,
+   * while secondary calls enter directly only when the pacer is open (no waiting
+   * primary, no secondary parked in `#pacer`, no active cooldown). Open burst
+   * slots dispatch synchronously so concurrent secondary loads still run in
+   * parallel; under contention at most one secondary parks in `#pacer` and the
+   * rest wait in `#secondaryQueue` so arriving primaries overtake them.
+   */
+  #pace<T>(
+    task: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal,
+    maxWaitMs: number,
+    priority: 'primary' | 'secondary',
+  ): Promise<T> {
+    if (priority !== 'secondary') {
+      return this.#runInPacer('primary', task, signal, maxWaitMs);
+    }
+    if (this.#disposed) {
+      return Promise.reject(requestCancelled('The aic pacer has been disposed.'));
+    }
+    if (signal.aborted) return Promise.reject(signal.reason);
+
+    const cooldownMs = this.#pacer.cooldown.remainingMs;
+    if (cooldownMs > maxWaitMs) {
+      return Promise.reject(secondaryShed('wait_projected', cooldownMs));
+    }
+    if (
+      this.#pacerWaiting.primary === 0 &&
+      this.#pacerWaiting.secondary === 0 &&
+      this.#secondaryQueue.length === 0 &&
+      cooldownMs === 0
+    ) {
+      return this.#runInPacer('secondary', task, signal, maxWaitMs);
+    }
+    if (maxWaitMs <= 0) {
+      return Promise.reject(secondaryShed('wait_projected', cooldownMs));
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const waiter: SecondaryWaiter = {
+        deadline: Date.now() + maxWaitMs,
+        reject,
+        signal,
+        start: (remainingMs) => {
+          this.#runInPacer('secondary', task, signal, remainingMs).then(resolve, reject);
+        },
+      };
+      waiter.shedTimer = setTimeout(() => {
+        waiter.shedTimer = undefined;
+        this.#drainSecondaryQueue();
+        if (!this.#removeSecondaryWaiter(waiter)) return;
+        const cooldownMs = this.#pacer.cooldown.remainingMs;
+        if (cooldownMs > 0) {
+          reject(secondaryShed('wait_elapsed', cooldownMs));
+          return;
+        }
+        // A pacer dispatch timer due this exact instant may not have fired yet:
+        // attempt a zero-wait admission so pacer.run() pumps due slots before shedding.
+        this.#runInPacer('secondary', task, signal, 0).then(resolve, reject);
+      }, maxWaitMs);
+      waiter.shedTimer.unref?.();
+      waiter.onAbort = () => {
+        if (!this.#removeSecondaryWaiter(waiter)) return;
+        reject(signal.reason);
+      };
+      signal.addEventListener('abort', waiter.onAbort, { once: true });
+      this.#secondaryQueue.push(waiter);
+      this.#scheduleCooldownWake();
+    });
+  }
+
+  #runInPacer<T>(
+    lane: 'primary' | 'secondary',
+    task: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal,
+    maxWaitMs: number,
+  ): Promise<T> {
+    let waiting = true;
+    this.#pacerWaiting[lane] += 1;
+    const release = () => {
+      if (!waiting) return;
+      waiting = false;
+      this.#pacerWaiting[lane] -= 1;
+      this.#drainSecondaryQueue();
+    };
+    const running = this.#pacer.run(
+      (pacerSignal) => {
+        try {
+          return task(pacerSignal);
+        } finally {
+          release();
+        }
+      },
+      { signal, maxWaitMs },
+    );
+    return running.finally(() => {
+      release();
+      this.#pruneSecondaryQueue();
+    });
+  }
+
+  #clearCooldownTimer(): void {
+    if (this.#cooldownTimer !== undefined) {
+      clearTimeout(this.#cooldownTimer);
+      this.#cooldownTimer = undefined;
+    }
+  }
+
+  #detachSecondaryWaiter(waiter: SecondaryWaiter): void {
+    if (waiter.shedTimer !== undefined) {
+      clearTimeout(waiter.shedTimer);
+      waiter.shedTimer = undefined;
+    }
+    if (waiter.onAbort) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+      waiter.onAbort = undefined;
+    }
+  }
+
+  #removeSecondaryWaiter(waiter: SecondaryWaiter): boolean {
+    const index = this.#secondaryQueue.indexOf(waiter);
+    if (index === -1) return false;
+    this.#secondaryQueue.splice(index, 1);
+    this.#detachSecondaryWaiter(waiter);
+    if (this.#secondaryQueue.length === 0) this.#clearCooldownTimer();
+    return true;
+  }
+
+  #pruneSecondaryQueue(): void {
+    if (this.#secondaryQueue.length === 0) return;
+    const cooldownMs = this.#pacer.cooldown.remainingMs;
+    if (cooldownMs === 0) return;
+    const now = Date.now();
+    const late: SecondaryWaiter[] = [];
+    for (const waiter of this.#secondaryQueue) {
+      if (cooldownMs > waiter.deadline - now) late.push(waiter);
+    }
+    for (const waiter of late) {
+      if (this.#removeSecondaryWaiter(waiter)) {
+        waiter.reject(secondaryShed('wait_projected', cooldownMs));
+      }
+    }
+    this.#scheduleCooldownWake();
+  }
+
+  #scheduleCooldownWake(): void {
+    if (this.#disposed || this.#secondaryQueue.length === 0) {
+      this.#clearCooldownTimer();
+      return;
+    }
+    if (this.#pacerWaiting.primary > 0 || this.#pacerWaiting.secondary > 0) return;
+    const cooldownMs = this.#pacer.cooldown.remainingMs;
+    if (cooldownMs <= 0) return;
+    this.#clearCooldownTimer();
+    this.#cooldownTimer = setTimeout(() => {
+      this.#cooldownTimer = undefined;
+      this.#drainSecondaryQueue();
+    }, cooldownMs);
+    this.#cooldownTimer.unref?.();
+  }
+
+  #drainSecondaryQueue(): void {
+    if (this.#draining || this.#disposed) return;
+    this.#draining = true;
+    try {
+      this.#pruneSecondaryQueue();
+      while (
+        this.#secondaryQueue.length > 0 &&
+        this.#pacerWaiting.primary === 0 &&
+        this.#pacerWaiting.secondary === 0 &&
+        this.#pacer.cooldown.remainingMs === 0
+      ) {
+        const waiter = this.#secondaryQueue.shift();
+        if (!waiter) break;
+        this.#detachSecondaryWaiter(waiter);
+        const remainingMs = Math.max(0, waiter.deadline - Date.now());
+        waiter.start(remainingMs);
+      }
+      this.#scheduleCooldownWake();
+    } finally {
+      this.#draining = false;
     }
   }
 
@@ -460,6 +683,20 @@ export class AicClient {
 }
 
 // --- Request helpers -----------------------------------------------------------
+
+function secondaryShed(shedKind: 'wait_elapsed' | 'wait_projected', cooldownMs: number): McpError {
+  const retryAfter = cooldownMs > 0 ? Math.ceil(cooldownMs / 1000) : undefined;
+  return rateLimited(
+    shedKind === 'wait_elapsed'
+      ? "The caller's wait budget ran out before the next aic request slot opened."
+      : "No aic request slot available within the caller's wait budget.",
+    {
+      reason: 'pacer_shed',
+      shedKind,
+      ...(retryAfter !== undefined ? { retryAfter } : {}),
+    },
+  );
+}
 
 /** The index stores composed text and does not compose search input. */
 export function searchJson(body: Record<string, unknown>): string {

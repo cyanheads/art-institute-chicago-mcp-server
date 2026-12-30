@@ -10,6 +10,7 @@
  */
 
 import type { Context } from '@cyanheads/mcp-ts-core';
+import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { type ArtworkBatchEntry, getAicService } from './aic-service.js';
 import { iiifImageLinks, sourceWidth, UNSIZED_URL, unsizedUrlClause } from './aic-text.js';
 import type { ArtworkDetail, ArtworkSection, ImageWidth } from './types.js';
@@ -341,9 +342,13 @@ async function loadLinked<Id extends number | string, Item extends { id: Id }>(
   try {
     batch = await load(union.slice(0, MAX_RELATED_MEDIA));
   } catch (error) {
-    if (ctx.signal.aborted) throw error;
+    ctx.signal.throwIfAborted();
+    if (!(error instanceof McpError) || error.code === JsonRpcErrorCode.RequestCancelled) {
+      throw error;
+    }
     ctx.log.warning(`Linked ${kind} could not be loaded; returning records without them`, {
-      error: error instanceof Error ? error.message : String(error),
+      code: error.code,
+      error: error.message,
     });
     return { ...none, failed: true };
   }

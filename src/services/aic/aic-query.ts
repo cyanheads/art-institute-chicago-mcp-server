@@ -3,25 +3,28 @@
  * @module services/aic/aic-query
  */
 
-import { rankingText, withoutStopWords } from './aic-text.js';
+import { normalizePhraseQuotes, rankingText, withoutStopWords } from './aic-text.js';
 
 /** `{ q }` carrying the query's ranking text, or nothing when no ranking text remains. */
 export function rankingParam(query: string | undefined): { q?: string } {
-  const q = query === undefined ? '' : rankingText(query);
+  const q = query === undefined ? '' : rankingText(normalizePhraseQuotes(query));
   return q ? { q } : {};
 }
 
 /**
- * The `simple_query_string` must clause. Over every field (no `fields`) it
- * sends the query without its stop words and lone punctuation or symbol words,
- * including words beside parentheses or an AND operator (`withoutStopWords`), which the keyword
- * fields would hold as required terms no record carries; named text fields
- * drop both on their own, so a query with `fields` goes as typed.
+ * The `simple_query_string` must clause. Matched curly double quotes and
+ * guillemets normalize to straight quotes first (`normalizePhraseQuotes`). Over
+ * every field (no `fields`) it then sends the query without its stop words and
+ * lone punctuation or symbol words, including words beside parentheses or an
+ * AND operator (`withoutStopWords`), which the keyword fields would hold as
+ * required terms no record carries; named text fields drop both on their own,
+ * so a query with `fields` goes with normalized phrase quotes only.
  */
 export function simpleQuery(query: string, fields?: readonly string[]): Record<string, unknown> {
+  const normalized = normalizePhraseQuotes(query);
   return {
     simple_query_string: {
-      query: fields ? query : withoutStopWords(query),
+      query: fields ? normalized : withoutStopWords(normalized),
       ...(fields ? { fields } : {}),
       default_operator: 'and',
     },

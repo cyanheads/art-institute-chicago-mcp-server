@@ -585,6 +585,11 @@ export function artworkWebUrl(id: number): string {
   return `${WEB_ORIGIN}/artworks/${id}`;
 }
 
+/** The article's public page (301s to the slugged URL). */
+export function articleWebUrl(id: number): string {
+  return `${WEB_ORIGIN}/articles/${id}`;
+}
+
 /** IIIF manifest URL; the museum publishes manifests for public-domain works. */
 export function manifestUrl(id: number): string {
   return `${API_BASE_URL}/artworks/${id}/manifest.json`;
@@ -669,6 +674,134 @@ export function buildImage(
 }
 
 // --- Search ranking text -----------------------------------------------------
+
+/**
+ * A letter, a number, or a symbol such as `©`, `★`, or an emoji. The index keeps
+ * some symbols as tokens (`★` finds the work whose text holds it) and drops
+ * others (`☆` finds nothing), and no Unicode class separates the two, so every
+ * symbol counts as a term. Punctuation and currency and math signs (`&`, `$`,
+ * `×`) do not.
+ */
+const TERM_CHARACTER = /[\p{L}\p{N}\p{So}\p{Extended_Pictographic}]/u;
+
+/** Scans from an opening `"` past its matching `"` (respecting `\"` escapes) or end of string. */
+function skipStraightQuoted(text: string, start: number): number {
+  let j = start + 1;
+  while (j < text.length) {
+    if (text[j] === '\\' && j + 1 < text.length) {
+      j += 2;
+      continue;
+    }
+    if (text[j] === '"') return j + 1;
+    j++;
+  }
+  return j;
+}
+
+/**
+ * Normalizes balanced curly double quotes (`“…”`, `„…“`, `„…”`) and guillemets
+ * (`«…»`) to straight double quotes (`"…"`) so Elasticsearch reads them as
+ * phrases and `rankingText` strips them. Scans left to right ($O(n \log n)$
+ * worst case via binary search over closed pairs): top-level straight-quoted
+ * segments not enclosed by a matched typographic pair pass verbatim (`\"`
+ * escapes and unterminated quotes included), two stacks match outermost
+ * non-overlapping pairs, inner `"` becomes `' '`, trailing odd `\` runs get a
+ * trailing `' '` so they cannot escape the emitted closing `"`, pairs whose
+ * inner text holds no {@link TERM_CHARACTER} stay unwrapped (with any inner `"`
+ * replaced by `' '` so no unmatched `"` remains), and unpaired, inch/prime, and
+ * single-quote marks stay untouched.
+ */
+export function normalizePhraseQuotes(text: string): string {
+  const curly: { ch: '“' | '„'; index: number }[] = [];
+  const guillemet: number[] = [];
+  const pairs: { open: number; close: number }[] = [];
+
+  const record = (open: number, close: number) => {
+    let lo = 0;
+    let hi = pairs.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if ((pairs[mid]?.open ?? 0) <= open) lo = mid + 1;
+      else hi = mid;
+    }
+    const prev = lo > 0 ? pairs[lo - 1] : undefined;
+    if (prev && open < prev.close) return;
+    pairs.length = lo;
+    pairs.push({ open, close });
+  };
+
+  for (let i = 0; i < text.length; ) {
+    const ch = text[i];
+    if (ch === '"' && curly.length === 0 && guillemet.length === 0) {
+      i = skipStraightQuoted(text, i);
+      continue;
+    }
+
+    if (ch === '„') {
+      curly.push({ ch: '„', index: i });
+    } else if (ch === '“') {
+      if (curly.at(-1)?.ch === '„') {
+        const open = curly.pop();
+        if (open) record(open.index, i);
+      } else {
+        curly.push({ ch: '“', index: i });
+      }
+    } else if (ch === '”') {
+      const open = curly.pop();
+      if (open) record(open.index, i);
+    } else if (ch === '«') {
+      guillemet.push(i);
+    } else if (ch === '»') {
+      const open = guillemet.pop();
+      if (open !== undefined) record(open, i);
+    }
+    i++;
+  }
+
+  if (pairs.length === 0) return text;
+
+  // Discard any pair starting inside a top-level straight-quoted segment not
+  // enclosed by an earlier matched pair (for example after an unclosed `“`).
+  const kept: { open: number; close: number }[] = [];
+  let pairIdx = 0;
+  for (let i = 0; i < text.length && pairIdx < pairs.length; ) {
+    const next = pairs[pairIdx];
+    if (next && i === next.open) {
+      kept.push(next);
+      pairIdx++;
+      i = next.close + 1;
+      continue;
+    }
+    if (text[i] === '"') {
+      const end = skipStraightQuoted(text, i);
+      while (pairIdx < pairs.length && (pairs[pairIdx]?.open ?? text.length) < end) {
+        pairIdx++;
+      }
+      i = end;
+      continue;
+    }
+    i++;
+  }
+
+  if (kept.length === 0) return text;
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const { open, close } of kept) {
+    parts.push(text.slice(cursor, open));
+    let inner = text.slice(open + 1, close).replaceAll('"', ' ');
+    if (!TERM_CHARACTER.test(inner)) {
+      parts.push(`${text[open]}${inner}${text[close]}`);
+    } else {
+      let backslashes = 0;
+      for (let k = inner.length - 1; k >= 0 && inner[k] === '\\'; k--) backslashes++;
+      if (backslashes % 2 === 1) inner += ' ';
+      parts.push(`"${inner}"`);
+    }
+    cursor = close + 1;
+  }
+  parts.push(text.slice(cursor));
+  return parts.join('');
+}
 
 /** Word breaks for `rankingText`: whitespace, and NUL, which the API trims from the ends of `q`. */
 const WORD_BREAKS = new RegExp(`[\\s${esc(0)}]+`);
@@ -761,15 +894,6 @@ const isQueryWhitespace = (token: string | undefined) => /^[ \t\n\r]+$/.test(tok
 
 /** An explicit AND and any whitespace beside it form one separator. */
 const isAndJoin = (token: string | undefined) => /^[ \t\n\r]*\+/.test(token ?? '');
-
-/**
- * A letter, a number, or a symbol such as `©`, `★`, or an emoji. The index keeps
- * some symbols as tokens (`★` finds the work whose text holds it) and drops
- * others (`☆` finds nothing), and no Unicode class separates the two, so every
- * symbol counts as a term. Punctuation and currency and math signs (`&`, `$`,
- * `×`) do not.
- */
-const TERM_CHARACTER = /[\p{L}\p{N}\p{So}\p{Extended_Pictographic}]/u;
 
 /** A word made only of `simple_query_string` syntax: AND, NOT, OR, and grouping. */
 const SYNTAX_WORD = /^[+|\-() \t\n\r]+$/;
