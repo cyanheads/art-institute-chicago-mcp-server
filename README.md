@@ -35,15 +35,15 @@ Search about 133,000 Art Institute of Chicago artworks, trace ownership and exhi
 
 | Tool | Description |
 |:---|:---|
-| `artic_search_artworks` | Search artworks by text and filters, with facet counts and date or acquisition-year sorting |
+| `artic_search_artworks` | Search artworks by text and filters (including height and width in whole cm), with facet counts and date or acquisition-year sorting |
 | `artic_get_artworks` | Read up to 100 works with named credits, histories, IIIF images and rights, related media and catalogue references |
 | `artic_search_artists` | Find artists, cultures, and organizations by name or id, with available Getty ULAN identifiers, life dates, artwork counts, and sample works |
-| `artic_search_exhibitions` | Search past, current, and upcoming exhibitions by text, date, artwork id, or artist id |
+| `artic_search_exhibitions` | Search past, current, and upcoming exhibitions by text, date, artwork id, or artist id, with linked scanned catalogues when available |
 | `artic_search_audio_guide` | Search audio-guide stops by text: title, MP3 URL, and transcript |
 | `artic_lookup_vocabulary` | List the values a search filter accepts, with artwork counts |
-| `artic_search_catalogues` | Search catalogue titles and text by phrase, artwork or publication |
-| `artic_read_catalogue_section` | Read a section or named part and locate passages by phrase |
-| `artic_find_events` | Find public programs by date and text, or check public and member hours |
+| `artic_search_catalogues` | Search scholarly catalogues, digital publications, museum articles and press releases by text, artwork or publication |
+| `artic_read_catalogue_section` | Read a catalogue section, digital publication article, museum article or press release, and locate passages by phrase |
+| `artic_find_events` | Find public programs by audience, event type, date and text, or check public and member hours |
 
 ### Resources
 
@@ -57,7 +57,7 @@ Search about 133,000 Art Institute of Chicago artworks, trace ownership and exhi
 
 | Skill | Description |
 |:---|:---|
-| `art-institute-chicago-guide` | Follow artist credits, research provenance and exhibitions, count results past the search window, read catalogue sections, match audio stops to works and interpret visit schedules and reuse terms |
+| `art-institute-chicago-guide` | Follow artist credits, filter by size, research provenance and exhibitions, count results past the search window, read catalogues and museum writing, match audio stops to works and filter visit schedules and reuse terms |
 
 The server serves it over MCP as `skill://art-institute-chicago-guide/SKILL.md`; it also ships in `skills/` in the npm package and Docker image.
 
@@ -69,11 +69,11 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 ### `artic_search_artworks` <sub>tool</sub>
 
-- `query` (every word must match, except common English words such as the and of and punctuation standing alone such as `&`, which are ignored; `"exact phrase"`, `-exclude`, `water + lilies`, and `a | b` work; it needs a word or number, and `*` alone matches every artwork) plus filters `artist`, `artist_id`, `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, `gallery`, `year_from` / `year_to` (date-span overlap, negative for BCE), `acquired_from` / `acquired_to` (fiscal year of acquisition, inclusive; works with no recorded year never match), `acquisition_year` (`recorded` or `unrecorded`), `provenance` (`recorded` or `unrecorded`: whether the record carries provenance text, not whether the provenance is complete), `public_domain_only`, `on_view_only`, `has_image` (a primary or an alternate image), and `has_sound` (linked sound recordings), combined with AND
+- `query` (every word must match, except common English words such as the and of and punctuation standing alone such as `&`, which are ignored; `"exact phrase"`, balanced curly double quotes and guillemets, `-exclude`, `water + lilies`, and `a | b` work; it needs a word or number, and `*` alone matches every artwork) plus filters `artist`, `artist_id`, `department`, `artwork_type`, `style`, `subject`, `classification`, `material`, `technique`, `theme`, `place_of_origin`, `gallery`, `year_from` / `year_to` (date-span overlap, negative for BCE), `acquired_from` / `acquired_to` (fiscal year of acquisition, inclusive; works with no recorded year never match), `acquisition_year` (`recorded` or `unrecorded`), `height_from` / `height_to` and `width_from` / `width_to` (positive whole centimetres ≥ 1, rounded down; diameter counts when height or width is absent; multi-measurement works match if any measurement fits, so height and width can come from different measurements; works without structured dimensions are excluded with a notice; inverted bounds fail with `invalid_dimension_range`), `provenance` (`recorded` or `unrecorded`: whether the record carries provenance text, not whether the provenance is complete), `public_domain_only`, `on_view_only`, `has_image` (a primary or an alternate image), and `has_sound` (linked sound recordings), combined with AND
 - Restrict a phrase to one history with `provenance_text` or `exhibition_text`. Both support exclusions and OR. Each requires text in that field. Combining `provenance_text` with `provenance: "unrecorded"` fails with `conflicting_provenance`.
 - Filter by one or more museum publishing levels. For fuller records without provenance text, use `{"publishing_level":["Web Cataloged","Web Everything"],"provenance":"unrecorded"}`. This excludes `Web Basic` and records of unknown level.
 - The `artist` filter keeps the conjunction in `Pond and Pond`. `Adler and Sullivan` finds `Adler & Sullivan, Architects`. For separate credits, try one partner’s name. A whole credit like `Caron a Lille` also matches `Caron à Lille`. Select a particular credit with `artist_id`. A blank name leaves the filter unset. Punctuation alone fails with `artist_without_terms`.
-- Up to 100 rows per page (default 10), within the first 1,000 matches; rows carry `main_reference_number` and, when recorded, `acquisition_fiscal_year` and `publishing_level`. `sort` is `relevance`, `date_asc`, `date_desc`, `acquired_desc` (recent acquisitions first), or `acquired_asc`; works missing the sorted field come last, and `sort_applied` reports `popularity` when relevance had no query text
+- Up to 100 rows per page (default 10), within the first 1,000 matches; rows carry `main_reference_number` and, when recorded, `dimensions`, `acquisition_fiscal_year`, and `publishing_level`. `sort` is `relevance`, `date_asc`, `date_desc`, `acquired_desc` (recent acquisitions first), or `acquired_asc`; works missing the sorted field come last, and `sort_applied` reports `popularity` when relevance had no query text
 - `facets` adds the top 15 values for any of 11 fields (the ten vocabularies and `artist`; `artist` counts every credited artist and rows carry `artist_id`); `limit: 0` returns counts only
 - To review acquisitions since 1933, search with `acquired_from: 1933`, then replace that bound with `acquisition_year: "unrecorded"` for the works whose dates are unknown. Combining `unrecorded` with either acquisition bound fails with `conflicting_acquisition_year`.
 
@@ -103,7 +103,7 @@ Keep the same requested limit when following `next_page`. A page must start with
 - Relationship filters cover recorded museum links; absent links do not prove an artwork or artist never appeared in a show
 - `sort` is `relevance`, `start_desc`, or `start_asc`, defaulting to relevance with a query and `start_desc` without; `status` is the museum's label and doesn't say whether a show is open (`when` does)
 - A missing date is unrecorded, not a run that did not happen: a show with no closing date is past when marked `Closed`, else current from its opening, and a date window reads it as running on its opening date alone (`Closed`) or on from it; a show with only a closing date ran on that date alone, and one with no dates matches no window
-- Rows carry dates, gallery, summary, web page, image, `artist_ids`, `artwork_count` and the listed works in museum order. Each `artworks` entry contains an `id` by default. Set `include_artwork_titles: true` to get `artworks[].title` where the museum supplies a matching title.
+- Rows carry dates, gallery, summary, web page, image, `artist_ids`, `artwork_count`, the listed works in museum order, and linked scanned catalogues or checklists in `documents` (`{ id, title, url }`, up to 400 unique document ids per call; absent when none load). Each `artworks` entry contains an `id` by default. Set `include_artwork_titles: true` to get `artworks[].title` where the museum supplies a matching title. Document titles are often file names, and linked files can carry rights beyond CC0.
 
 ---
 
@@ -125,22 +125,22 @@ Keep the same requested limit when following `next_page`. A page must start with
 
 ### `artic_search_catalogues` <sub>tool</sub>
 
-- Supply at least one of `query`, `artwork_id` and `publication_id`. Text searches titles and full content. All supplied filters apply together. Results include essays and letters without artwork links.
-- Results contain section metadata. Pass the section `id` to the reader. The number at the end of the original URL can differ.
+- Choose `source`: `catalogues` (default; accepts `query`, `artwork_id`, `publication_id`), `digital_publications` (`query`, `publication_id`), `articles` (`query`), or `press_releases` (`query`). Supply at least one condition accepted by the chosen source; unsupported id filters fail with `unsupported_filter`. Text searches titles and full content, and all supplied filters apply together. Catalogue results include essays and letters without artwork links.
+- Results carry `source`, `id`, `title`, and source-specific links (`author`, `publication_title`, `publication_id`, `artwork_id`, `accession`, `web_url`; article URLs are constructed as `https://www.artic.edu/articles/<id>`). Pass `id` together with the matching `source` to the reader because ids repeat across sources. For catalogues, the number at the end of the original URL can differ.
 
 ---
 
 ### `artic_read_catalogue_section` <sub>tool</sub>
 
-- Pass `id` to get an outline and the first 20,000 Unicode code points of text. Use `part` to select a named part. Follow `next_offset` with the same selection, or change the page length with `limit`.
+- Pass `id` and `source` (`catalogues` by default) to read the first 20,000 Unicode code points of plain text. For `catalogues`, the response includes an outline and accepts `part` to read a named part; other sources have no named parts (passing `part` fails with `invalid_part`), and records with no API text return empty text with a notice. Follow `next_offset` with the same `id`, `source`, and (for catalogues) `part`, or change the page length with `limit`.
 - For example, `{"id":36702616178,"part":"technical_report","find":"pinkish-beige"}` locates a passage about Monet’s ground layers. `find` searches from `offset` through the end of the selection, ignoring case, accents and quote and dash styles. Pass a match offset back without `find` to read from there.
 
 ---
 
 ### `artic_find_events` <sub>tool</sub>
 
-- Use `date_from` and `date_to` for inclusive Chicago dates from today onward. `query` searches text. Check the description for audience restrictions.
-- Dates of a recurring program share an `event_id`. Read the booking note alongside ticket, registration and access flags. They can disagree.
+- Filter by `audience` (`families`, `members`, `general_public`, `teens`, `researchers`, `educators`, `luminary`), `event_type` (`class`, `screening`, `special_event`, `talk`, `tour`), `query`, and inclusive Chicago dates `date_from` / `date_to` from today onward. For a family visit use `audience: "families"`. Each occurrence carries `audiences` and `event_types` when known.
+- Dates of a recurring program share an `event_id`; identical descriptions for repeat rows of the same `event_id` appear once per page (on the first row of that `event_id`, with a notice). Read the booking note alongside ticket, registration and access flags. They can disagree.
 - Use `limit: 0` for current weekday hours alone. Closed days omit times. Check the holiday note before applying the schedule to a later week.
 
 ---
@@ -165,7 +165,7 @@ Art Institute-specific:
 Agent-friendly output:
 
 - Rights travel with the data: `image.rights` (`public_domain` / `in_copyright`) on every image, with the 1686 px URL only where reuse is allowed and the source is at least that wide; the API's `license_text` verbatim; `description_attribution` when CC BY text is returned; `source_citation` on audio-guide, catalogue and visit results; `publication_license_text` and `publication_citation` with publication sections
-- Partial results instead of failures: `artic_get_artworks` reports `missing_ids` and `deferred_ids`, and when a secondary lookup (related media, publication sections, alternate image widths, artist counts, event details or hours) fails, the primary records still return with a `notice` naming what is missing
+- Partial results instead of failures: `artic_get_artworks` reports `missing_ids` and `deferred_ids`, and when a secondary lookup (related media, publication sections, alternate image widths, exhibition documents, digital publication titles, artist counts, event details or hours) fails, the primary records still return with a `notice` naming what is missing
 - Paging that names the next move: `totalCount`, `has_more`, `next_page`, and a `notice` for the next page, the 1,000-match ceiling, or the filter to loosen after zero hits
 
 ## Data and licensing
@@ -174,10 +174,10 @@ The museum sets terms by content type. Artwork, artist, exhibition, audio, catal
 
 | Content | Terms |
 |:---|:---|
-| Artwork metadata, artists, exhibitions, vocabulary terms, related media titles and links | CC0; a linked file can carry other rights |
+| Artwork metadata, artists, exhibitions, vocabulary terms, related media and exhibition document titles and links | CC0; a linked file can carry other rights |
 | Artwork `description` text | CC BY 4.0: credit the Art Institute of Chicago and cite the record's `web_url` |
 | Artwork images | Reusable only for public-domain works (`image.rights: "public_domain"`, CC0); other images need a rights check |
-| Publication sections (scholarly catalogue entries) | Noncommercial educational and personal use, with copyright notices kept and the source cited |
+| Scholarly catalogues, digital publications, museum articles and press releases | Noncommercial educational and personal use, with copyright notices kept and the source cited |
 | Audio-guide content, events and hours | Noncommercial educational and personal use, with copyright notices kept and the source cited |
 
 This server is an independent project and is not affiliated with or endorsed by the Art Institute of Chicago.
@@ -189,10 +189,12 @@ This server is an independent project and is not affiliated with or endorsed by 
 - Curatorial text is sparse: about 10% of artworks have a `description`, and about 73% carry no provenance text (97,960 of 133,375, 2026-11-24). `Web Basic` records lack provenance, exhibition history, publication history and inscriptions. About 1% of artists have a biography, and there is no nationality field, only `artist_display` prose.
 - About 15 artworks carry placeholder years and about 4,900 carry no dates; neither matches a year filter.
 - About a third of artworks (47,677 of 133,165, 2026-11-03) have no recorded acquisition fiscal year; they never match `acquired_from` / `acquired_to` and sort last by acquisition year.
+- Structured size filters (`height_from`/`height_to`, `width_from`/`width_to`) match whole centimetres rounded down and exclude works without structured dimensions; multi-measurement works can satisfy height and width from different measurements.
 - Some vocabulary titles are stored cut at 40 characters in the museum's data (`gelatin silver (developing-out-paper) pr`). Pass values as `artic_lookup_vocabulary` lists them.
 - The API's firewall refuses any request whose text contains markup such as `<script>`; the call fails as `request_blocked`.
-- About 4% of exhibitions list their artworks. 650 of 6,262 have no recorded closing date (2026-11-03); the date filters read those as described above.
+- About 4% of exhibitions list their artworks. 650 of 6,262 have no recorded closing date (2026-11-03); the date filters read those as described above. Exhibition `documents` load up to 400 unique ids per call, often carry file-name titles, and link to files that can carry rights beyond CC0.
 - Audio-guide stops have no artwork link. Some titles are file names, and some transcripts are in Spanish.
+- Filtering `artic_find_events` by `audience` or `event_type` stops if more than 1,000 upcoming events match the filter, the API's search window limit.
 - Image URLs can stop resolving when the museum unpublishes or replaces an image, and relevance order follows the museum's ranking, which may shift.
 
 ## Getting started
