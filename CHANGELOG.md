@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [0.6.0](changelog/0.6.x/0.6.0.md) — 2026-12-29 · ⚠️ Breaking
+
+Search and read digital publications, museum articles, and press releases, filter artworks by height and width, link scanned exhibition catalogues, filter events by audience and type, and pin search paging to one shard.
+
 ## [0.5.0](changelog/0.5.x/0.5.0.md) — 2026-12-28
 
 Search and read scholarly catalogues, trace artwork histories and plan a museum visit with public events and weekly hours.

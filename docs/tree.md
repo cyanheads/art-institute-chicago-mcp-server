@@ -1,6 +1,6 @@
 # art-institute-chicago-mcp-server - Directory Structure
 
-Generated on: 2026-12-28 17:49:39
+Generated on: 2026-12-30 01:58:06
 
 ```text
 art-institute-chicago-mcp-server/
@@ -29,6 +29,7 @@ art-institute-chicago-mcp-server/
 │   ├── 0.3.x/
 │   ├── 0.4.x/
 │   ├── 0.5.x/
+│   ├── 0.6.x/
 │   └── template.md
 ├── docs/
 │   └── design.md
@@ -175,6 +176,7 @@ art-institute-chicago-mcp-server/
 │   │       ├── catalogue-sections.ts
 │   │       ├── catalogue-text.ts
 │   │       ├── event-records.ts
+│   │       ├── exhibition-records.ts
 │   │       ├── response-cache.ts
 │   │       └── types.ts
 │   └── index.ts
