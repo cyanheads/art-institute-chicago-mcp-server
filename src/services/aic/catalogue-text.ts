@@ -72,6 +72,22 @@ function parseSection(html: string, trackMatches: boolean) {
   return { points, parts, runs };
 }
 
+/**
+ * Normalize plain-text museum copy without splitting `<section>` tags into parts.
+ * Runs `displayText` before and after `htmlToText`: line separators (U+2028) and
+ * invisible characters (U+FEFF/U+200B) normalize before line trimming so paragraphs
+ * round-trip through CommonMark cleanly, while the outer pass still strips controls
+ * decoded from numeric HTML entities.
+ */
+function parsePlainText(raw: string) {
+  const text = displayText(htmlToText(displayText(raw), 'keep'));
+  const points: string[] = [];
+  if (text.trim()) {
+    for (const point of text) points.push(point);
+  }
+  return { points, parts: [] as Part[], runs: [] as Run[] };
+}
+
 function partKey(name: string): string {
   return name.toLowerCase().replace(/[\s_-]+/g, '');
 }
@@ -145,12 +161,18 @@ interface Selection {
   find?: string | undefined;
   limit: number;
   offset: number;
+  parseParts?: boolean | undefined;
   part?: string | undefined;
 }
 
-/** Resolve a part against this section's outline, then page and search in that same scope. */
-export function readCatalogueText(html: string, { find, part, offset, limit }: Selection) {
-  const { points, parts, runs } = parseSection(html, Boolean(find));
+/** Resolve a part against this section's outline (when enabled), then page and search in that same scope. */
+export function readCatalogueText(
+  content: string,
+  { find, part, offset, limit, parseParts = true }: Selection,
+) {
+  const { points, parts, runs } = parseParts
+    ? parseSection(content, Boolean(find))
+    : parsePlainText(content);
   const key = part && partKey(part);
   const selected = part
     ? (parts.find((item) => item.part === part) ?? parts.find((item) => partKey(item.part) === key))

@@ -5,11 +5,24 @@
 
 import type { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { runToolContract } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
 import { afterEach, expect, it } from 'vitest';
 import { readCatalogueSection } from '@/mcp-server/tools/definitions/read-catalogue-section.tool.js';
 import { disposeAicService } from '@/services/aic/aic-service.js';
-import { jsonResponder, scriptedFetch, urlOfCall } from '../fixtures/aic-service-kit.js';
+import { readCatalogueText } from '@/services/aic/catalogue-text.js';
+import {
+  hangingResponder,
+  idsOf,
+  jsonResponder,
+  routedFetch,
+  scriptedFetch,
+  textResponder,
+  urlOfCall,
+} from '../fixtures/aic-service-kit.js';
 import {
   errorOf,
   installAicService,
@@ -26,6 +39,7 @@ afterEach(disposeAicService);
 
 const id = 36702616178;
 const metadata = {
+  source: 'catalogues',
   id,
   title: 'The Beach',
   publication_id: 135466,
@@ -349,3 +363,528 @@ it.each(UPSTREAM_FAILURES)(
     for (const word of forbidden ?? []) expect(JSON.stringify(result)).not.toContain(word);
   },
 );
+
+it.each(['', '   '])('treats blank source %j as default catalogues', async (source) => {
+  const fetch = serve('<section id="body">Text</section>');
+  const result = await read({ source });
+  expect(new URL(urlOfCall(fetch)).pathname).toBe('/api/v1/sections');
+  expect(output(result).section.source).toBe('catalogues');
+  expect(output(result).outline).toEqual([{ part: 'body', length: 4 }]);
+});
+
+it('rejects an unknown source before I/O', async () => {
+  const fetch = serve('text');
+  const result = await read({ source: 'blogs' });
+  expect(errorOf(result).data.reason).toBe('invalid_arguments');
+  expect(fetch).not.toHaveBeenCalled();
+});
+
+it.each(['digital_publications', 'articles', 'press_releases'] as const)(
+  'rejects part on %s before I/O with invalid_part',
+  async (source) => {
+    const fetch = serve('text');
+    const result = await read({ source, part: 'body' });
+    const error = errorOf(result);
+    const recovery = recoveryFor(readCatalogueSection, 'invalid_part');
+    expect(error).toMatchObject({
+      code: JsonRpcErrorCode.ValidationError,
+      data: { reason: 'invalid_part', retryable: false, recovery: { hint: recovery } },
+    });
+    expect(error.message).toContain(source);
+    expect(textOf(result)).toContain(recovery);
+    expect(fetch).not.toHaveBeenCalled();
+  },
+);
+
+it('reads digital_publications copy, resolves publication_title, decodes &amp;, handles blank part, and caches across pages', async () => {
+  const fetch = installAicService(
+    routedFetch({
+      '/api/v1/digital-publication-articles': jsonResponder(
+        envelope(
+          [
+            {
+              id: 38,
+              title: 'Siting a Multiple: Robert Motherwell’s A la pintura (1968–72)',
+              author_display: 'Jennifer R. Cohen',
+              digital_publication_id: 38,
+              web_url:
+                'https://www.artic.edu/digital-publications/38/perspectives-on-place/38/siting',
+              copy: ' First paragraph with https://example.test/?a=1&amp;b=2 and <section id="ignored">text</section> ',
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+      '/api/v1/digital-publications': jsonResponder(
+        envelope([{ id: 38, title: 'Perspectives on Place' }], { license: SECTION_LICENSE }),
+      ),
+    }),
+  );
+
+  const result = await run(readCatalogueSection, {
+    source: 'digital_publications',
+    id: 38,
+    part: '  ',
+    find: 'a=1&b=2',
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(new URL(urlOfCall(fetch, 0)).pathname).toBe('/api/v1/digital-publication-articles');
+  expect(Object.fromEntries(new URL(urlOfCall(fetch, 0)).searchParams)).toEqual({
+    ids: '38',
+    fields: 'id,title,web_url,author_display,digital_publication_id,copy',
+  });
+  expect(new URL(urlOfCall(fetch, 1)).pathname).toBe('/api/v1/digital-publications');
+  expect(idsOf(urlOfCall(fetch, 1))).toEqual([38]);
+
+  const out = output(result);
+  expect(out).toMatchObject({
+    section: {
+      source: 'digital_publications',
+      id: 38,
+      title: 'Siting a Multiple: Robert Motherwell’s A la pintura (1968–72)',
+      author: 'Jennifer R. Cohen',
+      publication_id: 38,
+      publication_title: 'Perspectives on Place',
+      web_url: 'https://www.artic.edu/digital-publications/38/perspectives-on-place/38/siting',
+    },
+    outline: [],
+    text: 'First paragraph with https://example.test/?a=1&b=2 and text',
+    offset: 0,
+    total_length: 59,
+    matches: [{ offset: 43, excerpt: 'raph with https://example.test/?a=1&b=2 and text' }],
+    license_text: SECTION_LICENSE,
+  });
+  expect(out.source_citation).toContain('Digital publication articles');
+  expect(out.source_citation).toContain('https://www.artic.edu/terms');
+  expect(out.notice).toBeUndefined();
+  const visible = markdownText(textOf(result));
+  for (const value of [
+    ...Object.values(out.section),
+    out.text,
+    SECTION_LICENSE,
+    out.source_citation,
+  ]) {
+    expect(visible).toContain(String(value));
+  }
+  expect(textOf(result)).toContain('- **Source:** digital_publications');
+  expect(textOf(result)).toContain('- **Author:** Jennifer R. Cohen');
+
+  await run(readCatalogueSection, { source: 'digital_publications', id: 38, offset: 10, limit: 5 });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('reads digital_publications copy: null (id 48) with empty text, web_url, no-text notice, and offset/find support', async () => {
+  const fetch = installAicService(
+    routedFetch({
+      '/api/v1/digital-publication-articles': jsonResponder(
+        envelope(
+          [
+            {
+              id: 48,
+              title: 'About',
+              web_url:
+                'https://www.artic.edu/digital-publications/34/malangatana-mozambique-modern/content#about',
+              copy: null,
+              author_display: null,
+              digital_publication_id: 34,
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+      '/api/v1/digital-publications': jsonResponder(
+        envelope([{ id: 34, title: 'Malangatana: Mozambique Modern' }], {
+          license: SECTION_LICENSE,
+        }),
+      ),
+    }),
+  );
+
+  const result = await run(readCatalogueSection, { source: 'digital_publications', id: 48 });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  const out = output(result);
+  expect(out).toMatchObject({
+    section: {
+      source: 'digital_publications',
+      id: 48,
+      title: 'About',
+      publication_id: 34,
+      publication_title: 'Malangatana: Mozambique Modern',
+      web_url:
+        'https://www.artic.edu/digital-publications/34/malangatana-mozambique-modern/content#about',
+    },
+    outline: [],
+    text: '',
+    offset: 0,
+    total_length: 0,
+  });
+  expect(out).not.toHaveProperty('next_offset');
+  expect(out).not.toHaveProperty('matches');
+  assertNotice(result, 'API carries no text');
+  expect(markdownText(textOf(result))).toContain(out.section.web_url!);
+
+  const searched = await run(readCatalogueSection, {
+    source: 'digital_publications',
+    id: 48,
+    offset: 10,
+    find: 'Mozambique',
+  });
+  expect(output(searched)).toMatchObject({
+    offset: 10,
+    text: '',
+    total_length: 0,
+    matches: [],
+  });
+  expect(output(searched)).not.toHaveProperty('next_offset');
+  assertNotice(searched, 'API carries no text');
+});
+
+it('degrades when /digital-publications fails on read (both copy and copy: null), rethrows cancellation, and skips when unlinked', async () => {
+  installAicService(
+    routedFetch({
+      '/api/v1/digital-publication-articles': jsonResponder(
+        envelope(
+          [
+            {
+              id: 48,
+              title: 'About',
+              web_url:
+                'https://www.artic.edu/digital-publications/34/malangatana-mozambique-modern/content#about',
+              copy: null,
+              author_display: null,
+              digital_publication_id: 34,
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+      '/api/v1/digital-publications': textResponder('down', 500, { 'content-type': 'text/plain' }),
+    }),
+  );
+
+  const degraded = await run(readCatalogueSection, { source: 'digital_publications', id: 48 });
+  const out = output(degraded);
+  expect(out.section).not.toHaveProperty('publication_title');
+  expect(textOf(degraded)).not.toContain('**Catalogue:**');
+  expect(textOf(degraded)).not.toContain('(untitled)');
+  assertNotice(degraded, 'Digital publication titles could not be loaded');
+  assertNotice(degraded, 'artic_read_catalogue_section');
+  assertNotice(degraded, 'API carries no text');
+
+  const ctx = createMockContext({ errors: readCatalogueSection.errors });
+  await readCatalogueSection.handler(
+    readCatalogueSection.input.parse({ source: 'digital_publications', id: 48 }),
+    ctx,
+  );
+  expect((ctx.log as MockContextLogger).calls.some((call) => call.level === 'warning')).toBe(true);
+
+  const controller = new AbortController();
+  const reason = new DOMException('cancel read secondary', 'AbortError');
+  installAicService(
+    routedFetch({
+      '/api/v1/digital-publication-articles': jsonResponder(
+        envelope([{ id: 38, title: 'Essay', copy: 'Body', digital_publication_id: 38 }], {
+          license: SECTION_LICENSE,
+        }),
+      ),
+      '/api/v1/digital-publications': (url, init) => {
+        controller.abort(reason);
+        return hangingResponder(url, init);
+      },
+    }),
+  );
+  const cancelled = await runToolContract(
+    readCatalogueSection,
+    { source: 'digital_publications', id: 38 },
+    { context: { signal: controller.signal } },
+  );
+  expect(errorOf(cancelled).code).toBe(JsonRpcErrorCode.RequestCancelled);
+  expect(textOf(cancelled)).toContain('cancel read secondary');
+
+  const unlinkedFetch = installAicService(
+    routedFetch({
+      '/api/v1/digital-publication-articles': jsonResponder(
+        envelope([{ id: 99, title: 'Standalone', copy: 'Text', digital_publication_id: null }], {
+          license: SECTION_LICENSE,
+        }),
+      ),
+      '/api/v1/digital-publications': () => {
+        throw new Error('secondary should not run for null digital_publication_id');
+      },
+    }),
+  );
+  const unlinked = await run(readCatalogueSection, { source: 'digital_publications', id: 99 });
+  expect(unlinkedFetch).toHaveBeenCalledTimes(1);
+  expect(output(unlinked).text).toBe('Text');
+});
+
+it('reads articles with built web_url, strips title <i> and U+FEFF/U+200B, and pages past 20,000 code points', async () => {
+  const longCopy = ` \ufeff${'a'.repeat(19_998)}🖌\u200b Needle ${'b'.repeat(2_756)} `;
+  const fetch = installAicService(
+    routedFetch({
+      '/api/v1/articles': jsonResponder(
+        envelope(
+          [
+            {
+              id: 1000,
+              title: 'Going Big for Chicago: Mary Cassatt’s Mural, <i>Modern Woman</i>',
+              copy: longCopy,
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+    }),
+  );
+
+  const page1 = await run(readCatalogueSection, { source: 'articles', id: 1000, find: 'needle' });
+  const out1 = output(page1);
+  expect(out1.section).toEqual({
+    source: 'articles',
+    id: 1000,
+    title: 'Going Big for Chicago: Mary Cassatt’s Mural, Modern Woman',
+    web_url: 'https://www.artic.edu/articles/1000',
+  });
+  expect(out1.outline).toEqual([]);
+  expect(out1.total_length).toBe(22_763);
+  expect(out1.offset).toBe(0);
+  expect(out1.next_offset).toBe(20_000);
+  expect([...out1.text]).toHaveLength(20_000);
+  expect(out1.matches).toEqual([
+    {
+      offset: 20_000,
+      excerpt: `${'a'.repeat(30)}🖌 Needle ${'b'.repeat(57)}`,
+    },
+  ]);
+  expect(out1.source_citation).toContain('Museum articles');
+  expect(textOf(page1)).not.toContain('**Catalogue:**');
+  expect(textOf(page1)).not.toContain('(untitled)');
+  assertNotice(page1, 'same id and source and continue at offset 20000');
+
+  const page2 = await run(readCatalogueSection, {
+    source: 'articles',
+    id: 1000,
+    offset: 20_000,
+  });
+  const out2 = output(page2);
+  expect(out2.text.startsWith('Needle ')).toBe(true);
+  expect(out2.next_offset).toBeUndefined();
+  expect(out1.text + out2.text).toBe(`${'a'.repeat(19_998)}🖌 Needle ${'b'.repeat(2_756)}`);
+  expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it('normalizes U+2028 line separators in press_releases copy with CommonMark round-trip parity', async () => {
+  installAicService(
+    routedFetch({
+      '/api/v1/press-releases': jsonResponder(
+        envelope(
+          [
+            {
+              id: 228,
+              title: 'Revoliutsiia! Demonstratsiia!',
+              web_url: 'https://www.artic.edu/press/press-releases/228/revoliutsiia',
+              copy: ' Shapiro Foundation.\u2028\u2028 Generous support\u2028 for photography. ',
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+    }),
+  );
+
+  const result = await run(readCatalogueSection, {
+    source: 'press_releases',
+    id: 228,
+    find: 'photography',
+  });
+  const out = output(result);
+  expect(out.text).toBe('Shapiro Foundation.\n\nGenerous support\nfor photography.');
+  expect(out.outline).toEqual([]);
+  expect(out.matches).toEqual([
+    {
+      offset: 42,
+      excerpt: 'undation.\n\nGenerous support\nfor photography.',
+    },
+  ]);
+  expect(out.source_citation).toContain('Museum press releases');
+  expect(markdownText(textOf(result))).toContain(out.text);
+  expect(textOf(result)).not.toContain('\u2028');
+  expect(textOf(result)).not.toContain('**Catalogue:**');
+});
+
+it('disambiguates identical id 18 across catalogues, articles, press_releases, and missing digital_publications', async () => {
+  const fetch = installAicService(
+    routedFetch({
+      '/api/v1/sections': jsonResponder(
+        envelope(
+          [
+            {
+              id: 18,
+              title: 'Foreword',
+              publication_id: 2,
+              publication_title: 'American Silver in the Art Institute of Chicago',
+              web_url: 'https://publications.artic.edu/americansilver/reader/collection/section/3',
+              content: '<section id="foreword">Silver foreword.</section>',
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+      '/api/v1/articles': jsonResponder(
+        envelope([{ id: 18, title: 'Your Move', copy: ' I enjoy playing chess. ' }], {
+          license: SECTION_LICENSE,
+        }),
+      ),
+      '/api/v1/press-releases': jsonResponder(
+        envelope(
+          [
+            {
+              id: 18,
+              title: 'Press Releases from 1956',
+              web_url: 'https://www.artic.edu/press/press-releases/18/press-releases-from-1956',
+              copy: ' To obtain the full text of any news releases in this index. ',
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+      '/api/v1/digital-publication-articles': jsonResponder(
+        envelope([], { license: SECTION_LICENSE }),
+      ),
+    }),
+  );
+
+  const cat = output(await run(readCatalogueSection, { source: 'catalogues', id: 18 }));
+  const art = output(await run(readCatalogueSection, { source: 'articles', id: 18 }));
+  const pr = output(await run(readCatalogueSection, { source: 'press_releases', id: 18 }));
+  const missing = await run(readCatalogueSection, { source: 'digital_publications', id: 18 });
+
+  expect(cat.section).toMatchObject({ source: 'catalogues', id: 18, title: 'Foreword' });
+  expect(cat.outline).toEqual([{ part: 'foreword', length: 16 }]);
+  expect(art.section).toMatchObject({
+    source: 'articles',
+    id: 18,
+    title: 'Your Move',
+    web_url: 'https://www.artic.edu/articles/18',
+  });
+  expect(art.text).toBe('I enjoy playing chess.');
+  expect(pr.section).toMatchObject({
+    source: 'press_releases',
+    id: 18,
+    title: 'Press Releases from 1956',
+  });
+  expect(pr.text).toContain('news releases in this index');
+  expect(errorOf(missing)).toMatchObject({
+    code: JsonRpcErrorCode.NotFound,
+    message: expect.stringContaining('digital_publications'),
+    data: { reason: 'section_not_found', retryable: false },
+  });
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it.each(['catalogues', 'digital_publications', 'articles', 'press_releases'] as const)(
+  'names source %s in section_not_found',
+  async (source) => {
+    installAicService(scriptedFetch(jsonResponder(envelope([], { license: SECTION_LICENSE }))));
+    const missing = await run(readCatalogueSection, { source, id: 999_999 });
+    expect(errorOf(missing)).toMatchObject({
+      code: JsonRpcErrorCode.NotFound,
+      message: expect.stringContaining(source),
+      data: { reason: 'section_not_found', retryable: false },
+    });
+  },
+);
+
+it.each(['digital_publications', 'articles', 'press_releases'] as const)(
+  'fails ServiceUnavailable when %s omits copy or license_text',
+  async (source) => {
+    for (const body of [
+      envelope([{ id: 18, title: 'Missing copy key' }], { license: SECTION_LICENSE }),
+      { data: [{ id: 18, title: 'No info', copy: 'text' }] },
+      envelope([{ id: 18, title: 'Blank license', copy: 'text' }], { license: ' ' }),
+    ]) {
+      installAicService(scriptedFetch(jsonResponder(body)));
+      expect(errorOf(await run(readCatalogueSection, { source, id: 18 })).code).toBe(
+        JsonRpcErrorCode.ServiceUnavailable,
+      );
+    }
+  },
+);
+
+it('keeps empty-markup /sections id 40770830693 succeeding with total_length 0', async () => {
+  installAicService(
+    scriptedFetch(
+      jsonResponder(
+        envelope(
+          [
+            {
+              id: 40770830693,
+              title: 'About This Catalogue',
+              publication_id: 141096,
+              publication_title:
+                'Gauguin Paintings, Sculpture, and Graphic Works at the Art Institute of Chicago',
+              web_url: 'https://publications.artic.edu/gauguin/reader/gauguinart/section/144458',
+              content: '<section id="figures"></section>',
+            },
+          ],
+          { license: SECTION_LICENSE },
+        ),
+      ),
+    ),
+  );
+  const result = await run(readCatalogueSection, { id: 40770830693 });
+  expect(output(result)).toMatchObject({
+    section: { source: 'catalogues', id: 40770830693 },
+    outline: [{ part: 'figures', length: 0 }],
+    text: '',
+    total_length: 0,
+  });
+  assertNotice(result, 'section contains no readable text');
+});
+
+it('normalizes plain-text copy in linear time across worst-case line-break and opener shapes', {
+  timeout: 0,
+}, () => {
+  const cpuMs = (work: () => void) => {
+    const start = process.threadCpuUsage();
+    work();
+    const { user, system } = process.threadCpuUsage(start);
+    return (user + system) / 1000;
+  };
+  const smallest = 5000;
+  const largest = smallest * 64;
+  const convert = (raw: string) =>
+    readCatalogueText(raw, { offset: 0, limit: 20_000, parseParts: false });
+  const shapes = [
+    (size: number) => `${'§1 x'.repeat(Math.ceil(size / 4)).slice(0, size)}\ny`,
+    (size: number) => '  \r\n'.repeat(Math.ceil(size / 4)).slice(0, size),
+    (size: number) => '<section id="a'.repeat(Math.ceil(size / 14)).slice(0, size),
+    (size: number) => '\ufeffa\u2028 '.repeat(Math.ceil(size / 4)).slice(0, size),
+  ];
+  for (const make of shapes) {
+    const perCallMs = (size: number, text: string) => {
+      const runs = largest / size;
+      const sample = () =>
+        cpuMs(() => {
+          for (let run = 0; run < runs; run++) convert(text);
+        });
+      const ms = Math.min(...Array.from({ length: 5 }, sample));
+      expect(ms, `${runs} × ${size} characters`).toBeLessThan(500);
+      return ms / runs;
+    };
+    const base = make(smallest);
+    convert(base);
+    perCallMs(smallest, base);
+    for (let size = smallest * 2; size < largest; size *= 2) {
+      const text = make(size);
+      convert(text);
+      perCallMs(size, text);
+    }
+    const text = make(largest);
+    convert(text);
+    const growth = Math.min(
+      ...Array.from({ length: 2 }, () => perCallMs(largest, text) / perCallMs(smallest, base)),
+    );
+    expect(growth).toBeLessThan(256);
+  }
+});

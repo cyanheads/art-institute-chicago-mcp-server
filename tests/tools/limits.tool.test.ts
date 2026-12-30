@@ -669,6 +669,10 @@ describe('number and boolean inputs', () => {
       'artic_search_artworks.year_to',
       'artic_search_artworks.acquired_from',
       'artic_search_artworks.acquired_to',
+      'artic_search_artworks.height_from',
+      'artic_search_artworks.height_to',
+      'artic_search_artworks.width_from',
+      'artic_search_artworks.width_to',
       'artic_search_artworks.public_domain_only',
       'artic_search_artworks.on_view_only',
       'artic_search_artworks.has_image',
@@ -785,5 +789,24 @@ describe('number and boolean inputs', () => {
     const blank = tool.input.parse({ ...required, [field]: '' });
     // Parsing keeps the key of a field that was sent, holding undefined when nothing defaults it.
     expect(blank).toStrictEqual({ ...omitted, [field]: omitted[field] });
+  });
+
+  it('defaults blank source to catalogues on both catalogue tools and clamps limits on non-catalogue sources', async () => {
+    expect(searchCatalogues.input.parse({ query: 'a', source: '' }).source).toBe('catalogues');
+    expect(searchCatalogues.input.parse({ query: 'a', source: '   ' }).source).toBe('catalogues');
+    expect(readCatalogueSection.input.parse({ id: 1, source: '' }).source).toBe('catalogues');
+    expect(readCatalogueSection.input.parse({ id: 1, source: '   ' }).source).toBe('catalogues');
+
+    const fetch = serveEmpty();
+    const result = await run(searchCatalogues, {
+      source: 'articles',
+      query: 'Nighthawks',
+      limit: 5000,
+    });
+    const out = structuredOf<Output>(result);
+    expect(out.cap).toBe(100);
+    expect(out.notice).toContain('Applied limit 100 to requested limit 5000');
+    surfaces(result, 'Applied limit 100 to requested limit 5000');
+    expect(new URL(urlOfCall(fetch)).pathname).toBe('/api/v1/articles/search');
   });
 });

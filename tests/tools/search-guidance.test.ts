@@ -37,7 +37,7 @@ it.each([
   ['artic_search_exhibitions', searchExhibitions.input, 'exhibition'],
   ['artic_search_artists', searchArtists.input, 'agent'],
   ['artic_search_audio_guide', searchAudioGuide.input, 'stop'],
-  ['artic_search_catalogues', searchCatalogues.input, 'section'],
+  ['artic_search_catalogues', searchCatalogues.input, 'record'],
   ['artic_find_events', findEvents.input, 'event'],
 ] as const)('says %s query needs a word or number and * alone matches all', (_name, input, row) => {
   expect(z.toJSONSchema(input, { io: 'input' })).toMatchObject(
